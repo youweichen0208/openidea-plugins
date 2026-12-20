@@ -1,0 +1,43 @@
+{
+	"name": "openidea-wiki",
+	"version": "0.1.0",
+	"private": true,
+	"description": "A local Markdown document editor for OpenIDEA",
+	"type": "module",
+	"engines": {
+		"node": ">=22.19"
+	},
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"check:lockfile": "node scripts/check-lockfile.mjs",
+		"typecheck": "tsc --noEmit",
+		"test": "npm run build && node --test tests/*.test.mjs",
+		"test:browser": "npm run build && node tests/browser.mjs",
+		"check": "npm run check:lockfile && npm run typecheck && npm test && npm run test:browser",
+		"dev": "npm run build && node scripts/dev.mjs"
+	},
+	"dependencies": {
+		"lowlight": "3.3.0",
+		"lucide": "1.94.0",
+		"markdown-it": "15.1.1",
+		"prosemirror-commands": "1.7.2",
+		"prosemirror-dropcursor": "1.8.4",
+		"prosemirror-gapcursor": "1.4.1",
+		"prosemirror-history": "1.5.3",
+		"prosemirror-inputrules": "1.7.0",
+		"prosemirror-keymap": "1.2.3",
+		"prosemirror-markdown": "1.14.3",
+		"prosemirror-model": "1.25.13",
+		"prosemirror-schema-list": "1.6.1",
+		"prosemirror-state": "1.4.4",
+		"prosemirror-tables": "1.8.5",
+		"prosemirror-transform": "1.13.0",
+		"prosemirror-view": "1.44.4"
+	},
+	"devDependencies": {
+		"esbuild": "0.28.2",
+		"playwright-core": "1.62.1",
+		"prettier": "3.10.3",
+		"typescript": "5.9.3"
+	}
+}

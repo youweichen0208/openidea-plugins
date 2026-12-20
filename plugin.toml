@@ -1,0 +1,13 @@
+id = "local.openidea-wiki"
+name = "OpenIDEA Wiki"
+version = "0.1.0"
+description = "Edit Markdown as a local document with an outline, code blocks and slash commands."
+engines.openidea = "^1.5"
+
+[[contributes.customEditors]]
+id = "wiki"
+title = "Wiki 文档"
+patterns = ["*.md", "*.markdown"]
+priority = "default"
+layout = "tab"
+web = "web/index.html"
