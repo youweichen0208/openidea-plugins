@@ -1,4 +1,5 @@
 import { ChevronsLeft, ChevronsRight } from 'lucide'
+import { assetStatus } from './assets.ts'
 import { action, el } from './dom.ts'
 
 const narrow = matchMedia('(max-width: 899px)')
@@ -13,7 +14,28 @@ export function createOutline(scroller: HTMLElement) {
 	const title = el('button', 'document-name')
 	const nav = el('nav')
 	nav.setAttribute('aria-label', '章节')
-	panel.append(hide, title, nav)
+	const header = el('div', 'outline-header')
+	header.append(hide)
+	panel.append(header, title, nav)
+	if (window.openidea) {
+		const check = el('button', 'asset-status', '插件诊断')
+		check.onclick = async () => {
+			const popup = el('dialog', 'link-dialog popup')
+			popup.setAttribute('aria-label', 'OpenWiki 插件诊断')
+			const info = el('p', '', '正在检查当前文档的读取权限…')
+			info.setAttribute('role', 'status')
+			const close = el('button', 'primary', '关闭')
+			close.onclick = () => popup.close()
+			popup.onclose = () => popup.remove()
+			popup.append(el('h3', '', 'OpenWiki 插件诊断'), info, close)
+			document.body.append(popup)
+			popup.showModal()
+			const { frontend, backend, problem } = await assetStatus()
+			const summary = problem || 'project.read 可用，当前文档路径通过检查'
+			info.replaceChildren('前端 ' + frontend, el('br'), 'WASM ' + (backend || '未确认'), el('br'), summary)
+		}
+		header.append(check)
+	}
 	document.body.prepend(shade, panel, show)
 	let desktop = true
 	let open = false

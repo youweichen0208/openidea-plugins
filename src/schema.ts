@@ -1,4 +1,4 @@
-import { Schema } from 'prosemirror-model'
+import { Schema, type Node } from 'prosemirror-model'
 import { schema as commonmark } from 'prosemirror-markdown'
 import { tableNodes } from 'prosemirror-tables'
 
@@ -7,12 +7,28 @@ export function allowedLink(href: string) {
 	return clean !== '' && (!/^[a-z][\w+.-]*:/i.test(clean) || /^(https?:\/\/|mailto:)/i.test(clean))
 }
 
-// Only explicitly embedded raster bytes can be displayed without filesystem or network access.
+// External images are resolved to raster bytes by the host, never by the DOM.
 export const embeddedImage = /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/]+=*$/i
 
+export function imageWidth(value: unknown): number | null {
+	const n = Number(value)
+	return Number.isInteger(n) && n >= 32 && n <= 4096 ? n : null
+}
+
 export const palette = ['#fff3a3', '#ccebc5', '#c8e4ff', '#ffd5e5', '#e5d5ff']
+function alignment(node: Node) {
+	return ['center', 'right'].includes(node.attrs.align) ? { style: 'text-align:' + node.attrs.align } : {}
+}
 const nodes = commonmark.spec.nodes
-	.update('heading', { ...commonmark.nodes.heading.spec, content: 'inline*' })
+	.update('code_block', {
+		...commonmark.nodes.code_block.spec,
+		attrs: { ...commonmark.nodes.code_block.spec.attrs, indent: { default: 0 } },
+	})
+	.update('paragraph', { ...commonmark.nodes.paragraph.spec, attrs: { align: { default: null } },
+		toDOM: node => ['p', alignment(node), 0] })
+	.update('heading', { ...commonmark.nodes.heading.spec, content: 'inline*',
+		attrs: { ...commonmark.nodes.heading.spec.attrs, align: { default: null } },
+		toDOM: node => ['h' + node.attrs.level, alignment(node), 0] })
 	.update('list_item', {
 		...commonmark.nodes.list_item.spec,
 		attrs: { checked: { default: null } },
@@ -47,9 +63,10 @@ const nodes = commonmark.spec.nodes
 	})
 	.update('image', {
 		...commonmark.nodes.image.spec,
+		attrs: { ...commonmark.nodes.image.spec.attrs, width: { default: null } },
 		toDOM(node) {
-			const { src, alt, title } = node.attrs
-			if (embeddedImage.test(src)) return ['img', { src, alt, title, loading: 'lazy' }]
+			const { src, alt, title, width } = node.attrs
+			if (embeddedImage.test(src)) return ['img', { src, alt, title, width: imageWidth(width), loading: 'lazy' }]
 			return [
 				'span',
 				{ class: 'image-ref', title: src, role: 'img', 'aria-label': alt || src },
@@ -58,6 +75,21 @@ const nodes = commonmark.spec.nodes
 		},
 	})
 	.append({
+		columns: {
+			group: 'block', content: 'column column', isolating: true,
+			toDOM: () => ['div', { class: 'wiki-columns' }, 0],
+			parseDOM: [{ tag: 'div.wiki-columns' }],
+		},
+		column: {
+			content: 'block+', isolating: true,
+			toDOM: () => ['div', { class: 'wiki-column' }, 0],
+			parseDOM: [{ tag: 'div.wiki-column' }],
+		},
+		callout: {
+			group: 'block', content: 'block+', defining: true,
+			toDOM: () => ['aside', { class: 'wiki-callout' }, 0],
+			parseDOM: [{ tag: 'aside.wiki-callout' }],
+		},
 		raw_block: {
 			group: 'block',
 			content: 'text*',
@@ -84,6 +116,7 @@ const nodes = commonmark.spec.nodes
 			tableGroup: 'block',
 			cellContent: 'paragraph',
 			cellAttributes: {
+				alignments: { default: null },
 				align: {
 					default: null,
 					getFromDOM: (dom) => dom.style.textAlign || null,
@@ -94,6 +127,16 @@ const nodes = commonmark.spec.nodes
 			},
 		}),
 	})
+
+function normalizeColor(value: string): string | null {
+    const hex = /^#(?:[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(value.trim())
+    if (hex) return hex[0].toLowerCase()
+    const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0(?:\.\d+)?|1(?:\.0+)?|\.\d+))?\s*\)$/i.exec(value.trim())
+    if (!rgb || rgb.slice(1, 4).some((part) => Number(part) > 255)) return null
+    const channels = rgb.slice(1, 4).map((part) => Number(part).toString(16).padStart(2, '0')).join('')
+    const alpha = rgb[4] === undefined ? '' : Math.round(Number(rgb[4]) * 255).toString(16).padStart(2, '0')
+    return '#' + channels + alpha
+}
 
 const marks = commonmark.spec.marks
 	.update('link', {
@@ -109,16 +152,25 @@ const marks = commonmark.spec.marks
 		],
 		toDOM(mark) {
 			const { href, title } = mark.attrs
-			return ['a', { href: allowedLink(href) ? href : null, title: title || href, rel: 'noreferrer' }, 0]
+			return ['a', { href: allowedLink(href) ? href : null, title: title || href, rel: 'noopener noreferrer' }, 0]
 		},
 	})
 	.append({
 		highlight: {
 			attrs: { color: { default: null } },
 			parseDOM: [
-				{ tag: 'mark', getAttrs: (el) => ({ color: palette.find((c) => c === el.dataset.color) || null }) },
+				{ tag: 'mark', getAttrs: (el) => ({ color: normalizeColor(el.dataset.color || el.style.backgroundColor || '') }) },
+				{ style: 'background-color', getAttrs: (value) => { const color = normalizeColor(String(value)); return color ? { color } : false } },
 			],
-			toDOM: (mark) => ['mark', { 'data-color': mark.attrs.color }, 0],
+			toDOM: (mark) => {
+				const color = normalizeColor(String(mark.attrs.color || ''))
+				return ['mark', { 'data-color': color, ...(color && !palette.includes(color) ? { style: 'background-color: ' + color } : {}) }, 0]
+			},
+		},
+		text_color: {
+			attrs: { color: {} },
+			parseDOM: [{ style: 'color', getAttrs: (value) => { const color = normalizeColor(String(value)); return color ? { color } : false } }],
+			toDOM: (mark) => ['span', { style: 'color: ' + (normalizeColor(String(mark.attrs.color)) || '#000000') }, 0],
 		},
 		wiki: {
 			attrs: { target: {} },

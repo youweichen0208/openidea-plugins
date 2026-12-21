@@ -14,7 +14,8 @@
 		"test": "npm run build && node --test tests/*.test.mjs",
 		"test:browser": "npm run build && node tests/browser.mjs",
 		"check": "npm run check:lockfile && npm run typecheck && npm test && npm run test:browser",
-		"dev": "npm run build && node scripts/dev.mjs"
+		"dev": "npm run build && node scripts/dev.mjs",
+		"link:global": "npm run build && node scripts/dev.mjs --link"
 	},
 	"dependencies": {
 		"lowlight": "3.3.0",

@@ -1,6 +1,6 @@
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import assert from 'node:assert/strict'
 
 const base = 'http://openidea-plugin.localhost/local.openidea-wiki/test/web/'
@@ -20,6 +20,47 @@ export async function host(browser, example) {
 	const page = await browser.newPage({ viewport: { width: 1319, height: 925 } })
 	page.setDefaultTimeout(4500)
 	const errors = []
+	const requests = []
+	const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+	const files = new Map([
+		['./docs/a b.png', png],
+		['https://images.example.org/p.png', png],
+	])
+	const dialogs = { saves: 0, cancel: false, outside: false, mismatch: false }
+	await page.exposeFunction('assetRequest', (msg) => {
+		const [, id, op, ...rest] = msg.split(':')
+		const path = rest.join(':')
+		requests.push({ id, op, path })
+		let result = null
+		if (op === 'status' && !dialogs.legacy)
+			result = (dialogs.backend || path) + ':' + (dialogs.scope || 'ready')
+		if (op === 'open' && path === './docs/test 1.pdf') result = ''
+		if ((op === 'remote' || op === 'retry') && path.startsWith('https://bad.example.org/'))
+			return 'wiki:' + id + ':denied'
+		if ((op === 'image' || op === 'remote' || op === 'retry') && files.has(path))
+			result = 'data:image/png;base64,' + files.get(path)
+		if (op === 'next' && !dialogs.noSuggestion) {
+			const [date, n] = path.split(':')
+			let i = Number(n)
+			do {
+				result = date + '-screenshot-' + String(i++).padStart(2, '0') + '.png'
+			} while (files.has('./' + result))
+		}
+		if (op === 'saved' && path.startsWith('/project/notes/')) {
+			const relative = './' + path.slice('/project/notes/'.length)
+			if (files.has(relative)) result = relative + '\n' + files.get(relative)
+		}
+		// Simulate the host refusing a real file/directory symlink. Never
+		// write through the link, or let a request supply the filesystem path.
+		if (dialogs.symlink && ((op === 'saved' && path === '/project/notes/' + dialogs.symlink.name) ||
+			(op === 'image' && path === './' + dialogs.symlink.name))) {
+			const { root, link } = dialogs.symlink
+			assert.ok(!realpathSync(link).startsWith(realpathSync(root) + sep))
+			dialogs.symlink.refused.push(op)
+			result = null
+		}
+		return 'wiki:' + id + ':' + (result === null ? 'error' : 'ok:' + result)
+	})
 	page.on('pageerror', (e) => {
 		errors.push(e.message)
 		console.error(e.message, e.stack?.slice(0, 300))
@@ -71,6 +112,20 @@ export async function host(browser, example) {
 			return {}
 		}
 		if (op === 'saveFile') {
+			if (args.name.endsWith('.png')) {
+				dialogs.saves++
+				if (dialogs.cancel) {
+					dialogs.cancelled = true
+					return { value: null }
+				}
+				if (dialogs.pause)
+					await new Promise((resolve) => {
+						dialogs.resume = resolve
+					})
+				if (dialogs.symlink) return { value: '/project/notes/' + dialogs.symlink.name }
+				files.set('./' + args.name, dialogs.mismatch ? 'bad' : args.base64)
+				return { value: (dialogs.outside ? '/outside/' : '/project/notes/') + args.name }
+			}
 			draft = args.data
 			return { value: args.name }
 		}
@@ -84,12 +139,16 @@ export async function host(browser, example) {
 			const m=e.data
 			if(e.source!==document.querySelector('iframe').contentWindow||m?.tag!=='openidea-view')return
 			if(m.key && (m.key.metaKey||m.key.ctrlKey) && m.key.key.toLowerCase()==='s')return window.rpc({op:'save'})
+			if(m.text?.startsWith('wiki:'))return send({text:await window.assetRequest(m.text)})
 			if(typeof m.call!=='number')return
 			if(m.op==='openFile'){
 				const bytes=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='),c=>c.charCodeAt(0))
 				return send({reply:m.call,value:{name:'dot.png',data:bytes}})
 			}
-			if(m.op==='saveFile')m.args.data=new TextDecoder().decode(m.args.bytes)
+			if(m.op==='saveFile') {
+				m.args.data=new TextDecoder().decode(m.args.bytes)
+				if (m.args.name.endsWith('.png'))m.args.base64=btoa(String.fromCharCode(...m.args.bytes))
+			}
 			const reply=await window.rpc({op:m.op,args:m.args})
 			send({reply:m.call,...reply})
 		})
@@ -110,7 +169,7 @@ export async function host(browser, example) {
 	)
 	const until = async (fn, what) => {
 		const start = Date.now()
-		while (!fn()) {
+		while (!(await fn())) {
 			if (Date.now() - start > 2800) throw new Error('Timeout: ' + what + '; actual ' + text.slice(0, 180))
 			await page.waitForTimeout(16)
 		}
@@ -120,6 +179,27 @@ export async function host(browser, example) {
 		frame,
 		editor,
 		errors,
+		requests,
+		files,
+		dialogs,
+		outsideLink(directory) {
+			const fixture = mkdtempSync(join(dir, 'links-'))
+			const root = join(fixture, 'project')
+			const notes = join(root, 'notes')
+			const outside = join(fixture, 'outside')
+			mkdirSync(notes, { recursive: true })
+			mkdirSync(outside)
+			const source = join(outside, 'dot.png')
+			writeFileSync(source, Buffer.from(png, 'base64'), { flag: 'wx' })
+			if (directory) symlinkSync(outside, join(notes, 'redirect'), 'dir')
+			else symlinkSync(source, join(notes, 'dot.png'))
+			const name = directory ? 'redirect/dot.png' : 'dot.png'
+			dialogs.symlink = { root, name, link: join(notes, name), refused: [] }
+			return () => {
+				assert.equal(readFileSync(source).toString('base64'), png)
+				delete dialogs.symlink
+			}
+		},
 		until,
 		get text() {
 			return text

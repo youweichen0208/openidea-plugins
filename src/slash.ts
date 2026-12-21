@@ -14,6 +14,8 @@ import {
 	Image,
 	Paperclip,
 	Table2,
+	Columns2,
+	MessageSquareText,
 	type IconNode,
 } from 'lucide'
 import { isInTable } from 'prosemirror-tables'
@@ -32,9 +34,12 @@ const entries: Entry[] = [
 	['bulleted', 'Bulleted List', List, '无序列表 项目符号 ul', 'violet'],
 	['code', 'Code Block', Braces, '代码块 源码 snippet', 'green'],
 	['quote', 'Quote', Quote, '引用 blockquote'],
+	['column', 'Column', Columns2, '分栏 两栏 列 columns'],
+	['callout', 'Callout', MessageSquareText, '提示块 高亮块 提醒', 'orange'],
 	['divider', 'Divider', SeparatorHorizontal, '分割线 分隔线 水平线 hr', 'orange'],
 	['link', 'Link', Link, '链接 超链接 url'],
 	['todo', 'Todo', SquareCheck, '清单 待办 任务 checkbox task', 'purple'],
+	['screenshot', 'Screenshot', Image, '截图 screenshot PNG', 'yellow'],
 	['image', 'Image', Image, '图片 照片 插图 photo', 'yellow'],
 	['file', 'Video or File', Paperclip, '视频 文件 附件 attachment media', 'cyan'],
 	['table', 'Table', Table2, '表格', 'green'],
@@ -80,7 +85,7 @@ export function slashMenu(launch: (type: string) => void) {
 		close()
 		editor.dispatch(tr)
 		editor.focus()
-		if (['link', 'file', 'image'].includes(type)) launch(type)
+		if (['link', 'file', 'image', 'screenshot'].includes(type)) launch(type)
 		else if (!blocks[type](editor.state, editor.dispatch, editor) && type !== 'text')
 			notify('当前位置无法插入该内容')
 	}
@@ -90,7 +95,7 @@ export function slashMenu(launch: (type: string) => void) {
 		let group = ''
 		for (const [i, item] of items.entries()) {
 			const [name, label, path, , color] = item
-			const category = entries.indexOf(item) < 11 ? 'Basics' : 'Common'
+			const category = entries.indexOf(item) < 13 ? 'Basics' : 'Common'
 			if (group !== category) {
 				menu.append(el('div', 'category', category))
 				group = category

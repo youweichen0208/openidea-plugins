@@ -1,9 +1,12 @@
 import { common, createLowlight } from 'lowlight'
-import { Check, Copy, ChevronDown } from 'lucide'
+import { Check, Copy, ChevronDown, ChevronRight, WrapText } from 'lucide'
 import type { Node } from 'prosemirror-model'
-import { Plugin } from 'prosemirror-state'
+import { closeHistory } from 'prosemirror-history'
+import { NodeSelection, Plugin } from 'prosemirror-state'
 import { Decoration, DecorationSet, type NodeViewConstructor } from 'prosemirror-view'
 import { action, el, icon, notify } from './dom.ts'
+import { codeLanguage } from './code-language.ts'
+import { codeMenu } from './code-menu.ts'
 
 const highlighter = createLowlight(common)
 const languages = highlighter.listLanguages().sort()
@@ -47,8 +50,8 @@ function tokens(block: Node) {
 function decorate(doc: Node) {
 	const marks: Decoration[] = []
 	doc.descendants((node, pos) => {
-		if (node.type.name === 'heading' && node.attrs.level === 1) {
-			const number = /^\d+[.、](?=\s)/.exec(node.textContent)
+		if (node.type.name === 'heading' && node.attrs.level <= 3) {
+			const number = /^\d+\.(?= )/.exec(node.textBetween(0, node.content.size, '', '\uFFFC'))
 			if (number) marks.push(Decoration.inline(pos + 1, pos + 1 + number[0].length, { class: 'number' }))
 		}
 		if (node.type.name === 'code_block') {
@@ -69,24 +72,36 @@ export const syntax = new Plugin<DecorationSet>({
 			return this.getState(state)
 		},
 	},
+	view() {
+		return { update(view) {
+			const { $from } = view.state.selection
+			for (let depth = $from.depth; depth > 0; depth--) {
+				if ($from.node(depth).type.name === 'code_block') {
+					const node = view.nodeDOM($from.before(depth))
+					if (node instanceof HTMLElement && node.classList.contains('is-collapsed')) node.dispatchEvent(new Event('wiki-expand-code'))
+					break
+				}
+			}
+		} }
+	},
 })
 
-export const codeBlock: NodeViewConstructor = (initial, view, getPos) => {
+export const codeBlock = (serialize: (doc: Node) => string): NodeViewConstructor => (initial, view, getPos) => {
 	const dom = el('div', 'code-block')
 	const bar = el('div', 'code-title')
 	bar.contentEditable = 'false'
 	const label = el('span', 'code-caption', 'Code block')
 	const controls = el('div', 'code-tools')
-	const selector = el('label', 'code-language')
-	const current = el('span')
-	const select = el('select')
-	select.setAttribute('aria-label', '代码语言')
-	for (const name of ['', ...languages]) select.add(new Option(name || 'Plain text', name))
-	selector.append(current, icon(ChevronDown, 14), select)
-	select.addEventListener('change', () => {
+	const selector = codeLanguage(languages, name => {
 		const pos = getPos()
 		if (pos === undefined || !view.editable) return
-		view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { params: select.value }))
+		const lang = language(current)
+		if (name !== lang && !(name === '' && lang === 'plaintext')) {
+			// Preserve the rest of an imported fence's info string, including metadata.
+			const suffix = current.attrs.params.trimStart().replace(/^\S+/, '')
+			const params = (name || (suffix.trim() ? 'plaintext' : '')) + suffix
+			view.dispatch(closeHistory(view.state.tr).setNodeMarkup(pos, undefined, { ...current.attrs, params }))
+		}
 		view.focus()
 	})
 	const pre = el('pre')
@@ -112,24 +127,94 @@ export const codeBlock: NodeViewConstructor = (initial, view, getPos) => {
 			else notify('代码已选中，请按 ⌘C 或 Ctrl+C 复制')
 		}
 	})
-	controls.append(selector, copy)
+	const collapse = action(ChevronDown, '折叠代码', () => {
+		const collapsed = !dom.classList.contains('is-collapsed')
+		if (collapsed) {
+			const pos = getPos()
+			if (pos !== undefined) {
+				const node = view.state.doc.nodeAt(pos)
+				const { from, to } = view.state.selection
+				if (node && from < pos + node.nodeSize && to > pos) view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, pos)))
+			}
+		}
+		setCollapsed(collapsed)
+	})
+	function setCollapsed(collapsed: boolean) {
+		dom.classList.toggle('is-collapsed', collapsed)
+		const label = collapsed ? '展开代码' : '折叠代码'
+		collapse.title = label
+		collapse.setAttribute('aria-label', label)
+		collapse.setAttribute('aria-expanded', String(!collapsed))
+		collapse.replaceChildren(icon(collapsed ? ChevronRight : ChevronDown, 16))
+	}
+	setCollapsed(false)
+	dom.addEventListener('wiki-expand-code', () => setCollapsed(false))
+	const wrap = action(WrapText, '自动换行', () => {
+		const enabled = dom.classList.toggle('is-wrapped')
+		wrap.setAttribute('aria-pressed', String(enabled))
+		scheduleGutter()
+	})
+	wrap.setAttribute('aria-pressed', 'false')
+	controls.append(collapse, selector.dom, wrap, copy)
 	bar.append(label, controls)
+	const disposeMenu = codeMenu(view, getPos, dom, bar, controls, serialize)
 	pre.append(gutter, contentDOM)
 	dom.append(bar, pre)
-	let count = 0
+	let current = initial
+	let frame = 0
+	function scheduleGutter() {
+		if (frame) cancelAnimationFrame(frame)
+		frame = requestAnimationFrame(() => {
+			frame = 0
+			if (!dom.isConnected || dom.classList.contains('is-collapsed')) return
+			const lines = current.textContent.split('\n')
+			if (!dom.classList.contains('is-wrapped')) {
+				gutter.textContent = lines.map((_, i) => String(i + 1)).join('\n')
+				return
+			}
+			const pos = getPos()
+			if (pos === undefined) return
+			let offset = 0
+				const starts = lines.map(line => {
+					const start = offset
+					offset += line.length + 1
+					return start
+				})
+				const lineHeight = parseFloat(getComputedStyle(contentDOM).lineHeight)
+				const tops = lines.map((line, i) => line.length ? view.coordsAtPos(pos + 1 + starts[i], 1).top : NaN)
+				// Empty lines can resolve to the preceding wrapped row in the host WebView.
+				// Infer their positions from the next non-empty line where possible.
+				for (let i = tops.length - 2; i >= 0; i--) {
+					if (Number.isNaN(tops[i]) && Number.isFinite(tops[i + 1])) tops[i] = tops[i + 1] - lineHeight
+				}
+				if (Number.isNaN(tops[0])) tops[0] = view.coordsAtPos(pos + 1, 1).top
+				for (let i = 1; i < tops.length; i++) {
+					if (Number.isNaN(tops[i])) {
+						tops[i] = lines[i - 1].length
+							? view.coordsAtPos(pos + 1 + starts[i] - 1, -1).top + lineHeight
+							: tops[i - 1] + lineHeight
+					}
+				}
+				const numbers = lines.map((_, i) => {
+				const number = document.createElement('span')
+				number.textContent = String(i + 1)
+				number.style.display = 'block'
+				if (i + 1 < lines.length) number.style.height = `${Math.max(lineHeight, tops[i + 1] - tops[i])}px`
+				return number
+			})
+			const fragment = document.createDocumentFragment()
+			for (const number of numbers) fragment.append(number)
+			gutter.replaceChildren(fragment)
+		})
+	}
+	const observer = new ResizeObserver(scheduleGutter)
+	observer.observe(contentDOM)
 	function update(node: Node) {
 		if (node.type !== initial.type) return false
-		const name = language(node)
-		if (name && !Array.from(select.options).some((o) => o.value === name))
-			select.add(new Option(name, name))
-		current.textContent = name || 'Plain text'
-		select.value = name
-		select.disabled = !view.editable
-		const next = node.textContent.split('\n').length
-		if (count !== next) {
-			gutter.textContent = Array.from({ length: next }, (_, i) => String(i + 1)).join('\n')
-			count = next
-		}
+		current = node
+		dom.style.marginInlineStart = node.attrs.indent ? `min(${node.attrs.indent * 24}px, ${node.attrs.indent * 4}%)` : ''
+		selector.update(language(node), view.editable)
+		scheduleGutter()
 		return true
 	}
 	update(initial)
@@ -137,6 +222,7 @@ export const codeBlock: NodeViewConstructor = (initial, view, getPos) => {
 		dom,
 		contentDOM,
 		update,
+		destroy: () => { cancelAnimationFrame(frame); observer.disconnect(); selector.destroy(); disposeMenu() },
 		stopEvent: (e) => bar.contains(e.target as HTMLElement),
 		ignoreMutation: (m) => m.type !== 'selection' && !contentDOM.contains(m.target),
 	}

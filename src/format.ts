@@ -1,3 +1,4 @@
+import { blockTools } from './block-tools.ts'
 import {
 	Bold,
 	Italic,
@@ -16,7 +17,7 @@ import type { EditorView } from 'prosemirror-view'
 import { TextSelection } from 'prosemirror-state'
 import { el, action, place, notify } from './dom.ts'
 import { schema, allowedLink, palette } from './schema.ts'
-import { chooseFile, imageSource } from './files.ts'
+import { chooseFile, imageSource, saveNamedScreenshot } from './files.ts'
 
 const marks: [string, IconNode, string][] = [
 	['strong', Bold, '加粗'],
@@ -127,12 +128,13 @@ export function formatting(getView: () => EditorView) {
 	bar.setAttribute('aria-label', '文字格式')
 	bar.hidden = true
 	bar.onmousedown = (e) => e.preventDefault()
+	const tools = blockTools(bar,getView)
 	const colors = el('div', 'swatches popup')
 	colors.hidden = true
 	colors.onmousedown = (e) => e.preventDefault()
 	const pick = action(
 		ChevronDown,
-		'选择高亮颜色',
+		'选择文字或高亮颜色',
 		() => {
 			colors.hidden = !colors.hidden
 			pick.setAttribute('aria-expanded', String(!colors.hidden))
@@ -169,6 +171,39 @@ export function formatting(getView: () => EditorView) {
 		}
 		colors.append(button)
 	}
+	for (const [i, color] of ['#d83931', '#de7802', '#2e8b57', '#3370ff', '#7e37c6'].entries()) {
+		const button = el('button', 'swatch')
+		button.textContent = 'A'
+		button.title = ['红色', '橙色', '绿色', '蓝色', '紫色'][i] + '文字'
+		button.setAttribute('aria-label', button.title)
+		button.style.color = color
+		button.style.backgroundColor = 'transparent'
+		button.style.fontWeight = '700'
+		button.onclick = () => {
+			const view = getView()
+			const { from, to } = view.state.selection
+			closeColors()
+			if (view.editable && from !== to) {
+				view.dispatch(view.state.tr.addMark(from, to, schema.marks.text_color.create({ color })))
+				view.focus()
+			}
+		}
+		colors.append(button)
+	}
+	const resetText = el('button', 'swatch')
+	resetText.textContent = '×'
+	resetText.title = '清除文字颜色'
+	resetText.setAttribute('aria-label', resetText.title)
+	resetText.onclick = () => {
+		const view = getView()
+		const { from, to } = view.state.selection
+		closeColors()
+		if (view.editable && from !== to) {
+			view.dispatch(view.state.tr.removeMark(from, to, schema.marks.text_color))
+			view.focus()
+		}
+	}
+	colors.append(resetText)
 	document.body.append(colors)
 	document.addEventListener('pointerdown', (e) => {
 		if (!colors.hidden && !colors.contains(e.target as Element) && !pick.contains(e.target as Element))
@@ -192,17 +227,23 @@ export function formatting(getView: () => EditorView) {
 		const view = getView()
 		if (!view.editable || view.state.selection.$from.parent.type.spec.code) return
 		bar.hidden = true
-		if (type !== 'image') return linkDialog(view, type === 'file')
-		const { doc } = view.state
+		if (type !== 'image' && type !== 'screenshot') return linkDialog(view, type === 'file')
+		const { doc, selection } = view.state
 		try {
-			const choice = await chooseFile('图片', ['png', 'jpg', 'jpeg', 'gif', 'webp'])
+			const choice = await chooseFile('图片', type === 'screenshot' ? ['png'] : ['png', 'jpg', 'jpeg', 'gif', 'webp'])
 			if (!choice) return
 			if (view.state.doc !== doc || !view.editable) {
 				notify('正文已变化，请重新插入图片')
 				return
 			}
-			const block = schema.nodes.image.create({ src: imageSource(choice.data), alt: choice.name })
-			view.dispatch(view.state.tr.replaceSelectionWith(block).scrollIntoView())
+			const attrs = type === 'screenshot' ? await saveNamedScreenshot(choice.data, doc, view, choice.name) : {src:imageSource(choice.data),alt:choice.name}
+			if (!attrs) return
+			if (view.state.doc !== doc || !view.editable) {
+				notify(type === 'screenshot' ? '正文已变化，未插入截图' : '正文已变化，请重新插入图片')
+				return
+			}
+			const block = schema.nodes.image.create(attrs)
+			view.dispatch(view.state.tr.setSelection(selection).replaceSelectionWith(block).scrollIntoView())
 		} catch (error) {
 			notify(error instanceof Error ? error.message : '无法插入图片')
 		} finally {
@@ -213,6 +254,7 @@ export function formatting(getView: () => EditorView) {
 	document.body.append(bar)
 	function update() {
 		closeColors()
+		tools.hide()
 		const view = getView()
 		const { selection, doc } = view.state
 		const { from, to, $from } = selection
@@ -227,6 +269,7 @@ export function formatting(getView: () => EditorView) {
 			bar.hidden = true
 			return
 		}
+		tools.update()
 		for (const button of buttons) {
 			const mark = schema.marks[button.dataset.mark!]
 			button.setAttribute('aria-pressed', String(doc.rangeHasMark(from, to, mark)))
@@ -242,6 +285,7 @@ export function formatting(getView: () => EditorView) {
 		update,
 		hide: () => {
 			bar.hidden = true
+			tools.hide()
 			closeColors()
 		},
 	}

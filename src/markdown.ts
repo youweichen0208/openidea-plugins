@@ -1,12 +1,43 @@
+import { tableMarkdown } from './table-format.ts'
 import { MarkdownSerializer, defaultMarkdownSerializer } from 'prosemirror-markdown'
 import type { Node } from 'prosemirror-model'
 import { parse } from './parse.ts'
-import { schema } from './schema.ts'
+import { schema, imageWidth } from './schema.ts'
+import { sizedImage } from './width.ts'
 export { schema }
 
 const serializer = new MarkdownSerializer(
 	{
 		...defaultMarkdownSerializer.nodes,
+		code_block(state, node, parent, index) {
+			if (node.attrs.indent) state.write('<!-- openwiki:code-indent-' + node.attrs.indent + ' -->\n\n')
+			defaultMarkdownSerializer.nodes.code_block(state, node, parent, index)
+		},
+		image(state, node, parent, index) {
+			const width = imageWidth(node.attrs.width)
+			const { src, alt, title } = node.attrs
+			const html = width && sizedImage(src, alt, title, width)
+			if (html) return state.write(html)
+			defaultMarkdownSerializer.nodes.image(state, node, parent, index)
+			if (width) state.write(`<!-- openwiki-width: ${width} -->`)
+		},
+		paragraph(state, node, parent, index) {
+			if (node.attrs.align && node.content.size) state.write('<!-- openwiki:' + node.attrs.align + ' -->\n\n')
+			defaultMarkdownSerializer.nodes.paragraph(state, node, parent, index)
+		},
+		heading(state, node, parent, index) {
+			if (node.attrs.align) state.write('<!-- openwiki:' + node.attrs.align + ' -->\n\n')
+			defaultMarkdownSerializer.nodes.heading(state, node, parent, index)
+		},
+		columns(state, node) {
+			state.write('<!-- openwiki:columns -->\n\n' + printMarkdown(node.child(0)) +
+				'\n\n<!-- openwiki:column-break -->\n\n' + printMarkdown(node.child(1)) + '\n\n<!-- openwiki:end-columns -->')
+			state.closeBlock(node)
+		},
+		callout(state, node) {
+			state.write('<!-- openwiki:callout -->\n\n' + printMarkdown(node) + '\n\n<!-- openwiki:end-callout -->')
+			state.closeBlock(node)
+		},
 		bullet_list(state, node) {
 			state.renderList(node, '  ', () => '- ')
 		},
@@ -25,22 +56,10 @@ const serializer = new MarkdownSerializer(
 			state.closeBlock(node)
 		},
 		table(state, node) {
-			node.forEach((row, _, i) => {
-				const cells: string[] = []
-				const align: string[] = []
-				row.forEach((cell) => {
-					cells.push(printMarkdown(cell).replace(/\|/g, '\\|').replace(/\\?\n/g, '<br>'))
-					const a = cell.attrs.align
-					align.push(
-						(a === 'center' || a === 'left' ? ':' : '') +
-							'---' +
-							(a === 'center' || a === 'right' ? ':' : ''),
-					)
-				})
+			for (const [i, line] of tableMarkdown(node, printMarkdown).entries()) {
 				if (i) state.write('\n')
-				state.write('| ' + cells.join(' | ') + ' |')
-				if (!i) state.write('\n| ' + align.join(' | ') + ' |')
-			})
+				state.write(line)
+			}
 			state.closeBlock(node)
 		},
 	},
@@ -48,10 +67,11 @@ const serializer = new MarkdownSerializer(
 		...defaultMarkdownSerializer.marks,
 		highlight: {
 			open: (_, mark) =>
-				mark.attrs.color ? '<mark style="background-color: ' + mark.attrs.color + '">' : '<mark>',
+				/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(String(mark.attrs.color)) ? '<mark style="background-color: ' + mark.attrs.color + '">' : '<mark>',
 			close: '</mark>',
 			mixable: true,
 		},
+		text_color: { open: (_, mark) => '<span style="color: ' + (/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(String(mark.attrs.color)) ? mark.attrs.color : '#000000') + '">', close: '</span>', mixable: true },
 		wiki: {
 			open: (_, mark, parent, i) =>
 				parent.child(i).text === mark.attrs.target ? '[[' : '[[' + mark.attrs.target + '|',
@@ -103,6 +123,16 @@ export function openMarkdown(source: string) {
 		return value
 	}
 	function serialize(next: Node) {
+		// A blank paragraph after the final code block can hold the caret
+		// without changing the file or leaving whitespace after undo.
+		const last = next.lastChild
+		if (
+			last?.type === schema.nodes.paragraph &&
+			!last.content.size &&
+			next.childCount > 1 &&
+			next.child(next.childCount - 2).type === schema.nodes.code_block
+		)
+			next = next.cut(0, next.content.size - last.nodeSize)
 		if (doc.eq(next)) return source
 		const pieces = [prefix]
 		let prev: number | undefined

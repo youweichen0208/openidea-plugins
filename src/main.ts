@@ -7,14 +7,18 @@ import { EditorState, TextSelection } from 'prosemirror-state'
 import { EditorView } from 'prosemirror-view'
 import { schema, openMarkdown } from './markdown.ts'
 import { codeBlock } from './code.ts'
+import { imageView } from './image.ts'
 import { plugins } from './commands.ts'
+import { tableControls } from './table-controls.ts'
 import { formatting } from './format.ts'
+import { createFind } from './find.ts'
 import { slashMenu } from './slash.ts'
 import { createOutline } from './outline.ts'
 import { DocumentSession, type OpenDocument } from './session.ts'
 import { saveCopy, imageSource } from './files.ts'
 import { preview } from './preview.ts'
 import { el, notify } from './dom.ts'
+import { openExternalLink } from './links.ts'
 
 const root = document.querySelector<HTMLElement>('#editor')!
 const scroller = document.querySelector<HTMLElement>('#scroll')!
@@ -28,12 +32,14 @@ let frozen = false
 let refresh = 0
 const format = formatting(() => view)
 const slash = slashMenu((type) => void format.insert(type))
+const find = createFind(() => view)
 const currentText = () => model.serialize(view.state.doc)
 
 function updateTools() {
 	if (!view || view.isDestroyed) return
 	slash.update(view)
 	format.update()
+	find.refresh()
 }
 function refreshUI() {
 	if (!refresh)
@@ -72,6 +78,7 @@ function blocked(message: string) {
 }
 
 function load(value: OpenDocument) {
+	find.reset()
 	const oldPos = view?.state.selection.head
 	const previousScroll = scroller.scrollTop
 	const focus = view?.hasFocus()
@@ -83,7 +90,7 @@ function load(value: OpenDocument) {
 	format.hide()
 	outline.setName(file.name)
 	status(file.readOnly ? '只读文档' : '')
-	let state = EditorState.create({ doc: model.doc, plugins: plugins(() => void format.insert('link')) })
+	let state = EditorState.create({ doc: model.doc, plugins: [...plugins(() => void format.insert('link')), find.plugin, tableControls()] })
 	if (session && oldPos !== undefined) {
 		state = state.apply(
 			state.tr.setSelection(
@@ -105,7 +112,7 @@ function load(value: OpenDocument) {
 				'aria-readonly': String(file.readOnly || frozen),
 				spellcheck: 'false',
 			}),
-			nodeViews: { code_block: codeBlock },
+			nodeViews: { code_block: codeBlock(doc => model.serialize(doc)), image: imageView },
 			dispatchTransaction(this: EditorView, tr) {
 				if ((file.readOnly || frozen) && tr.docChanged) return
 				const next = this.state.apply(tr)
@@ -163,6 +170,7 @@ function load(value: OpenDocument) {
 					const a = (e.target as Element).closest('a')
 					if (a) {
 						e.preventDefault()
+						if (view.state.selection.empty && !e.altKey && e.button === 0 && openExternalLink(a.getAttribute('href'))) return true
 						if (view.editable && view.state.selection.empty) void format.insert('link')
 						return true
 					}
@@ -218,10 +226,33 @@ function load(value: OpenDocument) {
 			},
 		})
 	}
-	if (focus || !value.text) view.focus()
+	if (focus || (!value.text && (!session || navigator.userActivation?.hasBeenActive))) view.focus()
 	outline.refresh()
 	refreshUI()
 }
+
+root.addEventListener('click', (event) => {
+	if (
+		!view?.editable ||
+		view.composing ||
+		event.button !== 0 ||
+		event.shiftKey ||
+		event.ctrlKey ||
+		event.metaKey ||
+		event.altKey ||
+		!window.getSelection()?.isCollapsed ||
+		(event.target !== view.dom && event.target !== root)
+	)
+		return
+	const { doc } = view.state
+	if (doc.lastChild?.type !== schema.nodes.code_block) return
+	const block = view.nodeDOM(doc.content.size - doc.lastChild.nodeSize)
+	if (!(block instanceof HTMLElement) || event.clientY < block.getBoundingClientRect().bottom) return
+	const tr = view.state.tr.insert(doc.content.size, schema.nodes.paragraph.create())
+	tr.setSelection(TextSelection.create(tr.doc, doc.content.size + 1))
+	view.dispatch(tr.setMeta('addToHistory', false).scrollIntoView())
+	view.focus()
+})
 
 scroller.addEventListener('scroll', updateTools, { passive: true })
 window.addEventListener('resize', refreshUI)
