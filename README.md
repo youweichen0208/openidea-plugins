@@ -26,6 +26,17 @@ Priority order:
 3. Nearest ancestor (up to `maxLevelsUp`, stopping at `~`) containing `.openidea-workspace`
 4. Fallback to the open project's direct parent directory
 
+## Installation
+
+### From GitHub Releases (Recommended)
+
+1. Download `youweichen.workspace-0.1.0.oiplugin` from the [Releases](https://github.com/youweichen0208/openidea-workspace-plugin/releases) page.
+2. In OpenIDEA, open **Settings › Plugins › Install Plugin from Disk…** and select the downloaded `.oiplugin` file.
+   *(Note: `v0.1.0` is an unsigned community package, so OpenIDEA will show a standard confirmation prompt before installing.)*
+3. Reload or restart OpenIDEA when prompted.
+
+> Requires OpenIDEA **v0.1.61+** (plugin API `^1.22`).
+
 ## Development
 
 ```sh
