@@ -1,0 +1,35 @@
+# Workspace — OpenIDEA Plugin
+
+Integrate multi-project workspaces directly into OpenIDEA's native **Project** panel so every project in the workspace is expandable side-by-side, and open terminals at the workspace parent directory.
+
+## Features
+
+- **Native Project Panel Integration**:
+  - **Attach Projects to Project View (`layers` button / Project panel right-click › Workspace)**: pick one or more sibling projects to mount directly into OpenIDEA's **Project** tree as expandable roots (full native editing, LSP, Git, Find in Files).
+  - **Auto-Attach on Add (`+`)**: adding a project folder via the Workspace panel automatically attaches it into the **Project** panel.
+  - **Open / Manage Native Container Workspace**: open the parent directory as an OpenIDEA Container Workspace (`.openidea/workspace.json`), so every project appears in **Project** and even OpenIDEA's built-in Terminal starts in the workspace parent directory.
+  - **Instant Jump / Detach**: double-click any mounted project in the Workspace sidebar to reveal and focus it directly in the **Project** panel; right-click to detach.
+- **New Isolated Workspace (`Workspace: New Isolated Workspace…`)**:
+  - Enter a workspace name (e.g. `taurus`) and select its projects. The plugin creates `~/.openidea/workspaces/taurus` containing `.openidea/workspace.json` and symlinks to **only** those projects, then opens it.
+  - OpenIDEA's built-in `+` Terminal immediately opens with `youweichen@Mac taurus %` and `ls` lists **only** that workspace's projects.
+- **Automatic Symlink & Built-in Terminal Sync**:
+  - Activates on startup and watches `.openidea/workspace.json` (`on-event:files-changed`).
+  - Whenever projects are added/removed in **Manage Workspace…**, automatically updates the clean `~/.openidea/workspaces/<name>` symlink directory and syncs `[terminal] startDirectory` in `.openidea/settings.toml` so even workspaces stored in shared folders (`~/projects`) or generic folders (`~/workspace`) get a clean `<name>` prompt and isolated `ls`.
+  - Press `⌥⇧⌘T` (`Ctrl+Alt+Shift+T`) anytime to open a fresh isolated workspace terminal tab immediately.
+- **Batch Git Operations**: run `git status` (with inline status in the Workspace tree + Output tab) and `git pull --ff-only` across all repositories in the workspace.
+
+## Workspace Root Resolution
+
+Priority order:
+1. Active window is an OpenIDEA native Container Workspace (`.openidea/workspace.json`)
+2. Custom workspace root pinned via **Set Workspace Root…**
+3. Nearest ancestor (up to `maxLevelsUp`, stopping at `~`) containing `.openidea-workspace`
+4. Fallback to the open project's direct parent directory
+
+## Development
+
+```sh
+cargo test                 # Run unit and MockHost integration tests
+openidea-plugin build      # Compile wasm32-wasip2 component → dist/plugin.wasm & validate
+openidea-plugin link       # Link this directory into OpenIDEA (then Settings › Plugins › Reload)
+```

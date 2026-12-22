@@ -1,0 +1,402 @@
+id = "youweichen.workspace"
+name = "Workspace"
+version = "0.1.0"
+description = "Integrate multi-project workspaces into OpenIDEA's Project panel, manage projects from a dedicated sidebar, and open a terminal at the workspace root."
+authors = ["Youwei Chen"]
+license = "MIT"
+categories = ["tools"]
+icon = "icon.svg"
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-startup-finished",
+  "on-event:files-changed",
+  "on-event:project-tree-expanded",
+  "on-event:editor-focused",
+  "on-event:vcs-changed",
+]
+
+[capabilities]
+required = ["project.read", "project.write", "ide.commands", "storage", "events", "process:sh"]
+optional = ["fs.read:~/", "process:git"]
+
+[capabilities.reasons]
+"project.read" = "Read the active project's root path and .openidea/workspace.json to detect mounted workspace members."
+"project.write" = "Sync [terminal] startDirectory in a Container Workspace's .openidea/settings.toml so OpenIDEA's built-in Terminal opens inside the isolated workspace directory."
+"ide.commands" = "Attach or detach projects in the native Project panel, open native workspace dialogs, and open terminals at the workspace root."
+"storage" = "Save added/hidden workspace projects, custom workspace root overrides, and one-time hints."
+"events" = "Watch .openidea/workspace.json changes so isolated workspace symlinks stay in sync when projects are added or removed."
+"fs.read:~/" = "Search upward for a .openidea-workspace marker file and auto-discover sibling projects in the workspace."
+"process:git" = "Run git status and git pull --ff-only across repositories in the workspace."
+"process:sh" = "Create and sync an isolated directory named after your workspace containing symlinks strictly to this workspace's projects."
+
+[[contributes.views]]
+id = "workspace"
+title = "Workspace"
+icon = "icons/workspace.svg"
+location = "left"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "open-workspace"
+title = "Workspace: Open Workspace Panel"
+icon = "icons/workspace.svg"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "open-terminal"
+title = "Workspace: Open Terminal at Workspace Root"
+icon = "terminal"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "attach-all"
+title = "Workspace: Attach Projects to Project View…"
+icon = "layers"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "create-workspace"
+title = "Workspace: New Isolated Workspace…"
+icon = "icons/workspace.svg"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "open-native-workspace"
+title = "Workspace: Open / Manage Native Workspace…"
+icon = "folder"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "add-project"
+title = "Workspace: Add Project Folder…"
+icon = "plus"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "set-workspace-root"
+title = "Workspace: Set Workspace Root…"
+icon = "folder"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "reset-workspace"
+title = "Workspace: Reset Custom Root & Hidden Projects"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "workspace"
+title = "Workspace: Manage Workspace…"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "switch-project"
+title = "Workspace: Switch Project…"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "project-terminal"
+title = "Workspace: Open Terminal in Project…"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "git-status"
+title = "Workspace: Git Status (All Projects)"
+icon = "branch"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "git-pull"
+title = "Workspace: Git Pull (All Projects)"
+icon = "git-pull"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "sync-links"
+title = "Workspace: Sync Isolated Workspace Links"
+icon = "refresh"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "show-info"
+title = "Workspace: Show Info"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "view-reveal-project"
+title = "Reveal in Project View"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "view-attach-project"
+title = "Attach to Project View"
+icon = "layers"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "view-detach-project"
+title = "Detach from Project View"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "view-open-project"
+title = "Open Project"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "view-open-project-new-window"
+title = "Open Project in New Window"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "view-open-terminal"
+title = "Open Terminal Here"
+icon = "terminal"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "remove-project"
+title = "Remove from Workspace"
+icon = "trash"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.keymaps]]
+command = "open-terminal"
+key = "Ctrl+Alt+Shift+T"
+mac = "Meta+Alt+Shift+T"
+
+# Tools menu
+[[contributes.menus]]
+menu = "tools"
+command = "open-workspace"
+
+[[contributes.menus]]
+menu = "tools"
+command = "create-workspace"
+
+[[contributes.menus]]
+menu = "tools"
+command = "attach-all"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-native-workspace"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-terminal"
+
+[[contributes.menus]]
+menu = "tools"
+command = "sync-links"
+
+[[contributes.menus]]
+menu = "tools"
+command = "add-project"
+
+[[contributes.menus]]
+menu = "tools"
+command = "workspace"
+
+# Open In
+[[contributes.menus]]
+menu = "openIn"
+command = "open-terminal"
+
+# Project panel right-click submenu
+[[contributes.menus]]
+menu = "projectView.context"
+command = "attach-all"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "create-workspace"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "add-project"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "open-native-workspace"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "open-terminal"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "sync-links"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "git-status"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "git-pull"
+submenu = "Workspace"
+
+# Workspace sidebar tree context menu: root
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-open-terminal"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "sync-links"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "attach-all"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "create-workspace"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "open-native-workspace"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "add-project"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "set-workspace-root"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "git-status"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "git-pull"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "show-info"
+when = "viewItemKind == root"
+
+# Workspace sidebar tree context menu: mounted projects (already expandable in Project panel)
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-reveal-project"
+when = "viewItemKind == mounted"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-open-terminal"
+when = "viewItemKind == mounted"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-open-project-new-window"
+when = "viewItemKind == mounted"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-detach-project"
+when = "viewItemKind == mounted"
+
+# Workspace sidebar tree context menu: unmounted projects
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-attach-project"
+when = "viewItemKind == project || viewItemKind == added"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-open-project"
+when = "viewItemKind == project || viewItemKind == added"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-open-project-new-window"
+when = "viewItemKind == project || viewItemKind == added"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "view-open-terminal"
+when = "viewItemKind == project || viewItemKind == added"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "remove-project"
+when = "viewItemKind == project || viewItemKind == added"
+
+[[contributes.statusBar]]
+id = "workspace-root"
+text = "Workspace"
+icon = "icons/workspace.svg"
+tooltip = "Open Workspace panel (Meta+Alt+Shift+T for Workspace Terminal)"
+command = "open-workspace"
+
+[contributes.settings]
+title = "Workspace"
+schema = "settings.schema.json"

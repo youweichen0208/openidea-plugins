@@ -1,0 +1,2131 @@
+//! Workspace plugin for OpenIDEA.
+//!
+//! Integrates multi-project workspaces directly into OpenIDEA's native **Project** tool window
+//! (supporting both native Container Workspaces and attached sibling projects), provides a
+//! dedicated **Workspace** sidebar tool window (`[[contributes.views]]`), and lets you open a
+//! shell terminal at the workspace root (parent directory) with one shortcut or click.
+
+pub mod git;
+pub mod native_ws;
+pub mod projection;
+pub mod projects;
+pub mod root;
+pub mod settings_toml;
+pub mod state;
+
+use git::{PullOutcome, format_pull_report, format_status_table, parse_status, pull_args, status_args};
+use native_ws::{NativeMode, WORKSPACE_FILE, parse_workspace_json};
+use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent, Viewport, Views};
+use openidea_plugin::{
+    Context, Error, Event, FileKind, Invocation, NotificationLevel, PickItem, Plugin, Project, StatusItem, host,
+    register_plugin,
+};
+use projection::{
+    DEFAULT_WORKSPACES_BASE, IsolatedMode, ProjectionPlan, assign_link_names, create_workspace_command_args,
+    fingerprint, plan_projection, sanitize_slug, sync_command_args,
+};
+use projects::{
+    DEFAULT_PROJECT_MARKERS, DirError, DirItem, DirReader, ProjectEntry, discover_projects, merge_projects,
+    parse_markers,
+};
+use root::{Probe, Resolved, Source, basename, join_path, normalize_path, resolve_root};
+use settings_toml::{SETTINGS_FILE, upsert_terminal_start_directory};
+use std::collections::{BTreeMap, BTreeSet};
+
+const VIEW_ID: &str = "workspace";
+const STATUS_ITEM_ID: &str = "workspace-root";
+const NATIVE_PROJECT_VIEW_ID: &str = "project";
+const OUTPUT_CHANNEL: &str = "Workspace";
+const FALLBACK_HINT_KEY: &str = "workspace.fallback_hint_shown";
+const DEFAULT_MARKER: &str = ".openidea-workspace";
+const DEFAULT_MAX_LEVELS_UP: usize = 5;
+
+#[derive(Default)]
+pub struct WorkspacePlugin {
+    /// Cached single-line Git status summary per normalized project path (updated by Git Status).
+    git_summaries: BTreeMap<String, String>,
+    /// Last synced projection fingerprint per project root so repeated wakeup events are O(1) no-ops.
+    synced_fingerprints: BTreeMap<String, String>,
+    /// Tree item keys currently collapsed by the user in the Workspace panel.
+    collapsed: BTreeSet<String>,
+}
+
+struct Settings {
+    marker: String,
+    max_levels_up: usize,
+    project_markers: Vec<String>,
+    auto_attach_added: bool,
+    attach_on_click: bool,
+    isolated_mode: IsolatedMode,
+    isolated_dir: String,
+    open_in_new_window: bool,
+}
+
+impl Settings {
+    fn load() -> Self {
+        let marker = host::setting_string("marker")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_MARKER.to_owned());
+
+        let max_levels_up = host::setting_number("maxLevelsUp")
+            .map(|n| n.clamp(0.0, 32.0) as usize)
+            .unwrap_or(DEFAULT_MAX_LEVELS_UP);
+
+        let raw_markers = host::setting_string("projectMarkers")
+            .unwrap_or_else(|| DEFAULT_PROJECT_MARKERS.to_owned());
+        let project_markers = parse_markers(&raw_markers);
+
+        let auto_attach_added = host::setting_bool("autoAttachAdded").unwrap_or(true);
+        let attach_on_click = host::setting_string("projectClickAction")
+            .as_deref()
+            .unwrap_or("attach")
+            != "open";
+        let isolated_mode = IsolatedMode::parse(host::setting_string("isolatedTerminalMode").as_deref());
+        let isolated_dir = host::setting_string("isolatedWorkspaceDir")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_WORKSPACES_BASE.to_owned());
+        let open_in_new_window = host::setting_bool("openInNewWindow").unwrap_or(false);
+
+        Self {
+            marker,
+            max_levels_up,
+            project_markers,
+            auto_attach_added,
+            attach_on_click,
+            isolated_mode,
+            isolated_dir,
+            open_in_new_window,
+        }
+    }
+}
+
+struct HostFs;
+
+impl Probe for HostFs {
+    fn is_file(&self, path: &str) -> Option<bool> {
+        match host::fs::stat(path) {
+            Ok(stat) => Some(matches!(stat.kind, FileKind::File | FileKind::Symlink)),
+            Err(Error::NotFound(_)) => Some(false),
+            Err(Error::Denied(_)) => None,
+            Err(_) => Some(false),
+        }
+    }
+}
+
+impl DirReader for HostFs {
+    fn read_dir(&self, path: &str) -> Result<Vec<DirItem>, DirError> {
+        match host::fs::read_dir(path) {
+            Ok(entries) => Ok(entries
+                .into_iter()
+                .map(|e| DirItem {
+                    name: e.name,
+                    kind: e.kind,
+                })
+                .collect()),
+            Err(Error::Denied(cap)) => Err(DirError::Denied(cap)),
+            Err(e) => Err(DirError::Other(e.to_string())),
+        }
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        host::fs::stat(path).is_ok()
+    }
+}
+
+/// Parses a view tree item key (`"root:<path>"`, `"mounted:<path>"`, `"project:<path>"`, `"added:<path>"`).
+fn parse_item_key(key: &str) -> Option<(&str, &str)> {
+    let (kind, path) = key.split_once(':')?;
+    if path.is_empty() {
+        return None;
+    }
+    Some((kind, path))
+}
+
+fn read_native_mode(project: &Project, project_root: &str) -> NativeMode {
+    match project.read_file(WORKSPACE_FILE) {
+        Ok(raw) => parse_workspace_json(project_root, &raw).unwrap_or(NativeMode::Single),
+        Err(_) => NativeMode::Single,
+    }
+}
+
+fn has_container_workspace_at(dir: &str) -> bool {
+    let file = join_path(dir, WORKSPACE_FILE);
+    match host::fs::read_file(&file) {
+        Ok(raw) => parse_workspace_json(dir, &raw).is_some_and(|m| m.is_container()),
+        Err(_) => false,
+    }
+}
+
+impl Plugin for WorkspacePlugin {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        let _ = host::subscribe_paths("files-changed", &[WORKSPACE_FILE]);
+        self.sync_all_open_workspaces(false);
+        Ok(())
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let mut force = false;
+        let mut should_check = false;
+        for ev in events {
+            match ev {
+                Event::FilesChanged(fc) => {
+                    if fc
+                        .created
+                        .iter()
+                        .chain(&fc.modified)
+                        .chain(&fc.removed)
+                        .any(|p| p.ends_with(WORKSPACE_FILE) || p.ends_with(".openidea\\workspace.json"))
+                    {
+                        force = true;
+                        should_check = true;
+                    }
+                }
+                Event::EditorFocused(_) | Event::VcsChanged(_) | Event::Other { .. } => {
+                    should_check = true;
+                }
+                _ => {}
+            }
+        }
+        if should_check {
+            let changed = if let Ok(Some((project, project_root))) = self.try_active_project(ctx) {
+                let c = self.sync_project_workspace(&project, &project_root, false, force).is_some();
+                self.update_status_bar(&project, &project_root, true);
+                c
+            } else {
+                self.sync_all_open_workspaces(force)
+            };
+            if force || changed {
+                host::refresh_view(VIEW_ID);
+            }
+        }
+    }
+
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            "open-workspace" => self.cmd_open_workspace(),
+            "workspace" => self.run_menu(ctx),
+            "open-terminal" => self.cmd_open_terminal(ctx),
+            "attach-all" => self.cmd_attach_all(ctx),
+            "create-workspace" => self.cmd_create_workspace(ctx),
+            "open-native-workspace" => self.cmd_open_native_workspace(ctx),
+            "add-project" => self.cmd_add_project(ctx),
+            "set-workspace-root" => self.cmd_set_workspace_root(ctx),
+            "reset-workspace" => self.cmd_reset_workspace(ctx),
+            "switch-project" => self.cmd_switch_project(ctx),
+            "project-terminal" => self.cmd_project_terminal(ctx),
+            "git-status" => self.cmd_git_status(ctx),
+            "git-pull" => self.cmd_git_pull(ctx),
+            "sync-links" => self.cmd_sync_links(ctx),
+            "show-info" => self.cmd_show_info(ctx),
+            "view-reveal-project" => self.cmd_view_reveal_project(arg),
+            "view-attach-project" => self.cmd_view_attach_project(ctx, arg),
+            "view-detach-project" => self.cmd_view_detach_project(ctx, arg),
+            "view-open-project" => self.cmd_view_open_project(arg, false),
+            "view-open-project-new-window" => self.cmd_view_open_project(arg, true),
+            "view-open-terminal" => self.cmd_view_open_terminal(ctx, arg),
+            "remove-project" => self.cmd_remove_project(ctx, arg),
+            _ => Err(Error::NotFound(format!("unknown command {id}"))),
+        }
+    }
+}
+
+impl Views for WorkspacePlugin {
+    fn render(&mut self, view: &str, _viewport: Option<Viewport>, ctx: &Invocation) -> Result<View, Error> {
+        if view != VIEW_ID {
+            return Err(Error::NotFound(format!("unknown view {view}")));
+        }
+
+        let Some((project, project_root)) = self.try_active_project(ctx)? else {
+            return Ok(View::message("Open a project to manage its workspace."));
+        };
+
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        // Ensure a newly opened workspace is synced as soon as its sidebar renders (cached O(1) afterwards).
+        let _ = self.sync_project_workspace(&project, &project_root, false, false);
+        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+
+        let root_key = format!("root:{}", resolved.root);
+        let root_label = match &native {
+            NativeMode::Container { name, .. } if !name.is_empty() => name.as_str(),
+            _ => basename(&resolved.root),
+        };
+        let root_detail = format!("{} · {}", resolved.source.label(), resolved.root);
+        self.apply_status_bar(root_label, &resolved.root, entries.len(), true);
+
+        let root_expanded = !self.collapsed.contains(&root_key);
+        let mut items = Vec::with_capacity(if root_expanded { entries.len() + 1 } else { 1 });
+        items.push(
+            TreeItem::new(&root_key, root_label)
+                .icon("folder")
+                .detail(&root_detail)
+                .expandable(root_expanded),
+        );
+
+        if root_expanded {
+            for entry in &entries {
+                let kind = if entry.is_mounted {
+                    "mounted"
+                } else if entry.is_added {
+                    "added"
+                } else {
+                    "project"
+                };
+                let key = format!("{kind}:{}", entry.path);
+                let mut tags = Vec::new();
+                if entry.is_current {
+                    tags.push("current".to_owned());
+                }
+                if entry.is_mounted {
+                    tags.push("in Project".to_owned());
+                } else if entry.is_added {
+                    tags.push("added".to_owned());
+                }
+                if let Some(git_info) = self.git_summaries.get(normalize_path(&entry.path)) {
+                    tags.push(git_info.clone());
+                } else if !entry.markers.is_empty() {
+                    tags.push(entry.markers.join(", "));
+                }
+
+                let mut node = TreeItem::new(&key, &entry.name)
+                    .parent(&root_key)
+                    .icon(entry.icon_name());
+                if !tags.is_empty() {
+                    node = node.detail(&tags.join(" · "));
+                }
+                items.push(node);
+            }
+        }
+
+        let mounted_count = entries.iter().filter(|e| e.is_mounted).count();
+        let status = if fs_denied {
+            format!(
+                "{} projects ({} in Project) · grant optional `fs.read:~/` for auto-discovery",
+                entries.len(),
+                mounted_count
+            )
+        } else {
+            format!(
+                "{} projects ({} in Project) · double-click to reveal/attach in Project panel",
+                entries.len(),
+                mounted_count
+            )
+        };
+
+        let v = View::new(Body::Tree(items))
+            .button(Button::new("add-project", "Add & Attach Project").icon("plus"))
+            .button(Button::new("attach-all", "Attach Projects to Project View").icon("layers"))
+            .button(Button::new("open-native-workspace", "Open / Manage Native Workspace").icon("folder"))
+            .button(Button::new("open-terminal", "Workspace Terminal").icon("terminal"))
+            .button(Button::new("git-status", "Git Status").icon("branch"))
+            .button(Button::new("git-pull", "Git Pull").icon("git-pull"))
+            .button(Button::new("refresh", "Refresh").icon("refresh"))
+            .status(&status);
+
+        Ok(v)
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != VIEW_ID {
+            return Err(Error::NotFound(format!("unknown view {view}")));
+        }
+
+        match event {
+            ViewEvent::Button(id) => match id.as_str() {
+                "add-project" => {
+                    self.cmd_add_project(ctx)?;
+                }
+                "attach-all" => {
+                    self.cmd_attach_all(ctx)?;
+                }
+                "open-native-workspace" => {
+                    self.cmd_open_native_workspace(ctx)?;
+                }
+                "open-terminal" => {
+                    self.cmd_open_terminal(ctx)?;
+                }
+                "git-status" => {
+                    self.cmd_git_status(ctx)?;
+                }
+                "git-pull" => {
+                    self.cmd_git_pull(ctx)?;
+                }
+                "refresh" => {
+                    self.try_background_sync_links(ctx);
+                    host::refresh_view(VIEW_ID);
+                }
+                _ => {}
+            },
+            ViewEvent::Collapse(key) => {
+                self.collapsed.insert(key);
+                host::refresh_view(VIEW_ID);
+            }
+            ViewEvent::Expand(key) => {
+                self.collapsed.remove(&key);
+                host::refresh_view(VIEW_ID);
+            }
+            ViewEvent::Activate(key) => {
+                if let Some((kind, path)) = parse_item_key(&key) {
+                    match kind {
+                        "root" => {
+                            self.cmd_open_terminal(ctx)?;
+                        }
+                        "mounted" => {
+                            let _ = host::select_in_project_view(NATIVE_PROJECT_VIEW_ID, path, Some(true));
+                        }
+                        "project" | "added" => {
+                            let settings = Settings::load();
+                            if settings.attach_on_click {
+                                if self.attach_folder_to_project_view(path)? {
+                                    self.try_background_sync_links(ctx);
+                                }
+                            } else {
+                                host::open_project(path, settings.open_in_new_window)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl WorkspacePlugin {
+    fn cmd_open_workspace(&self) -> Result<Option<String>, Error> {
+        host::refresh_view(VIEW_ID);
+        host::reveal_view(VIEW_ID)?;
+        Ok(None)
+    }
+
+    fn run_menu(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let items = vec![
+            PickItem::new("create-workspace", "New Isolated Workspace…")
+                .description("Create a named workspace folder with project symlinks so built-in Terminal opens cleanly in it"),
+            PickItem::new("attach-all", "Attach Projects to Project View…")
+                .description("Mount sibling projects directly into OpenIDEA's Project panel"),
+            PickItem::new("open-native-workspace", "Open / Manage Native Workspace…")
+                .description("Open parent directory as an OpenIDEA Container Workspace (built-in terminal starts at root)"),
+            PickItem::new("add-project", "Add & Attach Project Folder…")
+                .description("Choose a folder to add and attach to the Project panel"),
+            PickItem::new("open-terminal", "Open Terminal at Workspace Root")
+                .description("Open a clean shell tab containing only this workspace's projects"),
+            PickItem::new("sync-links", "Sync Isolated Workspace Links")
+                .description("Refresh the symlinked workspace directory to match current projects"),
+            PickItem::new("open-workspace", "Open Workspace Panel")
+                .description("Reveal the Workspace sidebar panel"),
+            PickItem::new("set-workspace-root", "Set Workspace Root…")
+                .description("Pin a custom parent directory as the workspace root"),
+            PickItem::new("switch-project", "Switch Project…")
+                .description("Pick a project in the workspace and reveal or open it"),
+            PickItem::new("project-terminal", "Open Terminal in Project…")
+                .description("Pick any project in the workspace and open a terminal there"),
+            PickItem::new("git-status", "Git Status (All Projects)")
+                .description("Summarize branch and working tree status across all Git repos"),
+            PickItem::new("git-pull", "Git Pull (All Projects)")
+                .description("Run git pull --ff-only across all Git repos"),
+            PickItem::new("show-info", "Show Workspace Info")
+                .description("Display workspace root and projects in Output"),
+            PickItem::new("reset-workspace", "Reset Custom Root & Hidden Projects")
+                .description("Restore automatic root detection and unhide removed projects"),
+        ];
+
+        match host::pick("Workspace", &items)? {
+            Some(chosen) => self.run_command(&chosen, ctx, None),
+            None => Ok(None),
+        }
+    }
+
+    fn try_active_project(&self, ctx: &Invocation) -> Result<Option<(Project, String)>, Error> {
+        let Some(project) = ctx.project().or_else(host::invoking_project) else {
+            return Ok(None);
+        };
+        let root = project.root()?;
+        Ok(Some((project, root)))
+    }
+
+    fn active_project(&self, ctx: &Invocation) -> Result<(Project, String), Error> {
+        self.try_active_project(ctx)?
+            .ok_or_else(|| Error::Failed("no project is open in this window".into()))
+    }
+
+    fn resolve_workspace(&self, project_root: &str, native: &NativeMode, settings: &Settings) -> Resolved {
+        if native.is_container() {
+            return Resolved {
+                root: normalize_path(project_root).to_owned(),
+                source: Source::NativeContainer,
+            };
+        }
+        if let Some(custom) = state::get_custom_root(project_root) {
+            return Resolved {
+                root: custom,
+                source: Source::Custom,
+            };
+        }
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .filter(|h| root::is_within(project_root, h));
+        resolve_root(
+            project_root,
+            home.as_deref(),
+            &settings.marker,
+            settings.max_levels_up,
+            &HostFs,
+        )
+    }
+
+    /// Loads merged workspace projects (auto-discovered + natively mounted + manually added - hidden).
+    /// Returns `(projects, fs_read_was_denied)`.
+    fn load_workspace_projects(
+        &self,
+        resolved: &Resolved,
+        project_root: &str,
+        native: &NativeMode,
+        settings: &Settings,
+    ) -> (Vec<ProjectEntry>, bool) {
+        let added = state::get_added_projects(&resolved.root);
+        let hidden = state::get_hidden_projects(&resolved.root);
+
+        let current_for_discovery = if native.is_container() {
+            None
+        } else {
+            Some(project_root)
+        };
+
+        let include_symlinks = !native.is_container();
+        let (discovered, fs_denied) = match discover_projects(
+            &resolved.root,
+            current_for_discovery,
+            &settings.project_markers,
+            include_symlinks,
+            &HostFs,
+        ) {
+            Ok(list) => (list, false),
+            Err(DirError::Denied(_)) => (Vec::new(), true),
+            Err(DirError::Other(_)) => (Vec::new(), false),
+        };
+
+        let merged = merge_projects(
+            discovered,
+            native.members(),
+            &added,
+            &hidden,
+            Some(project_root),
+            native.is_container(),
+            &settings.project_markers,
+            &HostFs,
+        );
+        (merged, fs_denied)
+    }
+
+    fn execute_ide_action(&self, action: &str, arg: Option<&str>, purpose: &str) -> Result<bool, Error> {
+        match host::execute_command(action, arg) {
+            Ok(_) => Ok(true),
+            Err(Error::Denied(_)) => {
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Workspace: Permission Required",
+                    &format!("Grant `ide.commands` in Settings › Plugins › Workspace to {purpose}."),
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open_terminal_at(&self, dir: &str) -> Result<bool, Error> {
+        match host::execute_command("terminal.openAt", Some(dir)) {
+            Ok(_) => Ok(true),
+            Err(Error::Denied(_)) => {
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Workspace: Permission Required",
+                    "Grant `ide.commands` in Settings › Plugins › Workspace to open terminals at the workspace root. Alternatively, set Settings › Tools › Terminal › Start directory to `..`.",
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn attach_folder_to_project_view(&self, path: &str) -> Result<bool, Error> {
+        let ok = self.execute_ide_action(
+            "project.attachFolder",
+            Some(path),
+            "attach projects into the Project panel",
+        )?;
+        if ok {
+            host::refresh_view(VIEW_ID);
+        }
+        Ok(ok)
+    }
+
+    fn maybe_notify_fallback_hint(&self, resolved: &Resolved, marker: &str) {
+        if resolved.source != Source::ParentFallback {
+            return;
+        }
+        let already_shown = matches!(host::storage::get(FALLBACK_HINT_KEY), Ok(Some(v)) if v == "1");
+        if already_shown {
+            return;
+        }
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!(
+                "Using parent directory `{}`. Pin a root in the Workspace panel or create `{marker}`.",
+                resolved.root
+            ),
+        );
+        let _ = host::storage::set(FALLBACK_HINT_KEY, "1");
+    }
+
+    fn sync_all_open_workspaces(&mut self, force: bool) -> bool {
+        let Ok(open_projects) = host::projects() else {
+            return false;
+        };
+        let mut any = false;
+        for (i, project) in open_projects.into_iter().enumerate() {
+            if let Ok(project_root) = project.root() {
+                if self.sync_project_workspace(&project, &project_root, false, force).is_some() {
+                    any = true;
+                }
+                if i == 0 {
+                    self.update_status_bar(&project, &project_root, false);
+                }
+            }
+        }
+        any
+    }
+
+    fn update_status_bar(&self, project: &Project, project_root: &str, per_window: bool) {
+        let settings = Settings::load();
+        let native = read_native_mode(project, project_root);
+        let resolved = self.resolve_workspace(project_root, &native, &settings);
+        let (entries, _) = self.load_workspace_projects(&resolved, project_root, &native, &settings);
+        let name = match &native {
+            NativeMode::Container { name, .. } if !name.is_empty() => name.as_str(),
+            _ => basename(&resolved.root),
+        };
+        self.apply_status_bar(name, &resolved.root, entries.len(), per_window);
+    }
+
+    fn apply_status_bar(&self, name: &str, root_path: &str, count: usize, per_window: bool) {
+        let text = if count > 0 {
+            format!("Workspace: {name} ({count})")
+        } else {
+            format!("Workspace: {name}")
+        };
+        let tooltip = format!(
+            "Workspace `{name}` ({count} project(s)) · {root_path} · Click to open Workspace panel (Meta+Alt+Shift+T for Workspace Terminal)"
+        );
+        let item = StatusItem {
+            text,
+            tooltip: Some(tooltip),
+            command: Some("open-workspace".into()),
+        };
+        if per_window {
+            if host::set_window_status_item(STATUS_ITEM_ID, &item).is_err() {
+                host::set_status_item(STATUS_ITEM_ID, &item);
+            }
+        } else {
+            host::set_status_item(STATUS_ITEM_ID, &item);
+        }
+    }
+
+    /// Syncs symlinks and (for container workspaces stored outside their named folder) updates
+    /// `.openidea/settings.toml` `[terminal] startDirectory`.
+    /// When `force == false`, skips running `sh` if the exact fingerprint was already synced.
+    fn sync_project_workspace(
+        &mut self,
+        project: &Project,
+        project_root: &str,
+        notify_if_denied: bool,
+        force: bool,
+    ) -> Option<String> {
+        let settings = Settings::load();
+        let native = read_native_mode(project, project_root);
+        let resolved = self.resolve_workspace(project_root, &native, &settings);
+        let plan = self.compute_projection(&resolved, project_root, &native, &settings)?;
+        let key = normalize_path(project_root).to_owned();
+        let fp = fingerprint(&plan);
+        if !force && self.synced_fingerprints.get(&key).map(String::as_str) == Some(fp.as_str()) {
+            return None;
+        }
+        let dir = self.sync_projection(project, &plan, notify_if_denied).ok()??;
+        self.synced_fingerprints.insert(key, fp);
+        if native.is_container() && normalize_path(&dir) != normalize_path(project_root) {
+            sync_container_terminal_setting(project, &dir);
+        }
+        Some(dir)
+    }
+
+    fn cmd_open_terminal(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let target_dir = match self.compute_projection(&resolved, &project_root, &native, &settings) {
+            Some(plan) => match self.sync_projection(&project, &plan, true)? {
+                Some(dir) => {
+                    self.synced_fingerprints
+                        .insert(normalize_path(&project_root).to_owned(), fingerprint(&plan));
+                    if native.is_container() && normalize_path(&dir) != normalize_path(&project_root) {
+                        sync_container_terminal_setting(&project, &dir);
+                    }
+                    dir
+                }
+                None => resolved.root.clone(),
+            },
+            None => resolved.root.clone(),
+        };
+
+        if !self.open_terminal_at(&target_dir)? {
+            return Ok(None);
+        }
+        self.maybe_notify_fallback_hint(&resolved, &settings.marker);
+        Ok(Some(target_dir))
+    }
+
+    fn cmd_create_workspace(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let Some(raw_name) = host::input("New Workspace Name", None)? else {
+            return Ok(None);
+        };
+        let name = raw_name.trim().to_owned();
+        if name.is_empty() {
+            host::notify(NotificationLevel::Warning, "Workspace", "Workspace name cannot be empty.");
+            return Ok(None);
+        }
+
+        let (discovered, _) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let mut selected_paths: Vec<String> = Vec::new();
+
+        if !discovered.is_empty() {
+            let mut items: Vec<PickItem> = discovered
+                .iter()
+                .map(|p| PickItem::new(&p.path, &p.name).description(&p.path))
+                .collect();
+            items.push(
+                PickItem::new("__browse__", "Browse for another folder…")
+                    .description("Also open the folder chooser to add a project from elsewhere"),
+            );
+            let Some(chosen) = host::pick_many(&format!("Select Projects for `{name}`"), &items)? else {
+                return Ok(None);
+            };
+            let mut want_browse = false;
+            for key in chosen {
+                if key == "__browse__" {
+                    want_browse = true;
+                } else {
+                    selected_paths.push(normalize_path(&key).to_owned());
+                }
+            }
+            if want_browse
+                && let Some(extra) = host::pick_directory(&format!("Add Project to `{name}`"), Some(&resolved.root))?
+            {
+                let norm = normalize_path(&extra).to_owned();
+                if !selected_paths.contains(&norm) {
+                    selected_paths.push(norm);
+                }
+            }
+        } else if let Some(extra) = host::pick_directory(&format!("Add Project to `{name}`"), Some(&resolved.root))? {
+            selected_paths.push(normalize_path(&extra).to_owned());
+        } else {
+            return Ok(None);
+        }
+
+        if selected_paths.is_empty() {
+            host::notify(NotificationLevel::Info, "Workspace", "No projects selected.");
+            return Ok(None);
+        }
+
+        let slug = sanitize_slug(&name);
+        let target_dir = join_path(normalize_path(&settings.isolated_dir), &slug);
+        let links = assign_link_names(&selected_paths);
+        let ws_json = serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "name": name,
+            "projects": selected_paths,
+        }))
+        .map_err(|e| Error::Failed(e.to_string()))?;
+
+        let args = create_workspace_command_args(&target_dir, &links);
+        let created_dir = match project.run_process("sh", &args, Some(&ws_json)) {
+            Ok(out) if out.status == Some(0) => {
+                let printed = out.stdout.trim();
+                if printed.is_empty() {
+                    target_dir.clone()
+                } else {
+                    normalize_path(printed).to_owned()
+                }
+            }
+            Ok(out) => {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_owned()
+                } else {
+                    format!("sh exited with {:?}", out.status)
+                };
+                return Err(Error::Failed(format!("failed to create workspace: {msg}")));
+            }
+            Err(Error::Denied(_)) => {
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Workspace: Permission Required",
+                    "Grant `process:sh` in Settings › Plugins › Workspace to create isolated workspaces.",
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+
+        host::open_project(&created_dir, false)?;
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!(
+                "Created workspace `{name}` at `{created_dir}` with {} project(s).",
+                links.len()
+            ),
+        );
+        Ok(Some(created_dir))
+    }
+
+    fn cmd_sync_links(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let Some(plan) = self.compute_projection(&resolved, &project_root, &native, &settings) else {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                "Isolated symlink projection is inactive (create/open a Workspace, add projects, or set Isolated terminal mode to `always`).",
+            );
+            return Ok(None);
+        };
+
+        let Some(dir) = self.sync_projection(&project, &plan, true)? else {
+            return Ok(None);
+        };
+        self.synced_fingerprints
+            .insert(normalize_path(&project_root).to_owned(), fingerprint(&plan));
+        if native.is_container() && normalize_path(&dir) != normalize_path(&project_root) {
+            sync_container_terminal_setting(&project, &dir);
+        }
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!("Synced {} project link(s) in `{dir}`.", plan.links.len()),
+        );
+        Ok(Some(dir))
+    }
+
+    fn compute_projection(
+        &self,
+        resolved: &Resolved,
+        project_root: &str,
+        native: &NativeMode,
+        settings: &Settings,
+    ) -> Option<ProjectionPlan> {
+        let added = state::get_added_projects(&resolved.root);
+        let mut member_paths: Vec<String> = Vec::new();
+        match native {
+            NativeMode::Container { members, .. } | NativeMode::Attached { members, .. } => {
+                member_paths.extend(members.iter().cloned());
+                for p in &added {
+                    if !member_paths.iter().any(|m| normalize_path(m) == normalize_path(p)) {
+                        member_paths.push(p.clone());
+                    }
+                }
+            }
+            NativeMode::Single => {
+                if !added.is_empty() {
+                    member_paths.push(normalize_path(project_root).to_owned());
+                    for p in &added {
+                        if !member_paths.iter().any(|m| normalize_path(m) == normalize_path(p)) {
+                            member_paths.push(p.clone());
+                        }
+                    }
+                } else if settings.isolated_mode == IsolatedMode::Always {
+                    let (entries, _) = self.load_workspace_projects(resolved, project_root, native, settings);
+                    member_paths.extend(entries.into_iter().map(|e| e.path));
+                }
+            }
+        }
+
+        plan_projection(
+            settings.isolated_mode,
+            native,
+            &resolved.root,
+            &member_paths,
+            !added.is_empty(),
+            &settings.isolated_dir,
+        )
+    }
+
+    fn sync_projection(
+        &self,
+        project: &Project,
+        plan: &ProjectionPlan,
+        notify_if_denied: bool,
+    ) -> Result<Option<String>, Error> {
+        let args = sync_command_args(plan);
+        match project.run_process("sh", &args, None) {
+            Ok(out) if out.status == Some(0) => {
+                let printed = out.stdout.trim();
+                let resolved_dir = if printed.is_empty() {
+                    plan.dir.clone()
+                } else {
+                    normalize_path(printed).to_owned()
+                };
+                Ok(Some(resolved_dir))
+            }
+            Ok(out) => {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_owned()
+                } else {
+                    format!("sh exited with {:?}", out.status)
+                };
+                if notify_if_denied {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Workspace: Symlink Sync Failed",
+                        &format!("Could not sync isolated workspace links ({msg}); using physical root."),
+                    );
+                }
+                Ok(None)
+            }
+            Err(Error::Denied(_)) => {
+                if notify_if_denied {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Workspace: Permission Required for Isolation",
+                        "Grant `process:sh` in Settings › Plugins › Workspace to open terminals in an isolated symlink directory containing only this workspace's projects.",
+                    );
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn try_background_sync_links(&mut self, ctx: &Invocation) {
+        let Ok(Some((project, project_root))) = self.try_active_project(ctx) else {
+            return;
+        };
+        let _ = self.sync_project_workspace(&project, &project_root, false, true);
+    }
+
+    fn cmd_attach_all(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        // Ensure a newly opened workspace is synced as soon as its sidebar renders (cached O(1) afterwards).
+        let _ = self.sync_project_workspace(&project, &project_root, false, false);
+        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+
+        let unmounted: Vec<&ProjectEntry> = entries.iter().filter(|e| !e.is_mounted).collect();
+        if unmounted.is_empty() {
+            let msg = if fs_denied {
+                "Grant optional `fs.read:~/` to discover sibling projects, or use Add Project Folder… to attach a folder."
+            } else {
+                "All workspace projects are already mounted in the Project panel."
+            };
+            host::notify(NotificationLevel::Info, "Workspace", msg);
+            return Ok(None);
+        }
+
+        let items: Vec<PickItem> = unmounted
+            .iter()
+            .map(|p| PickItem::new(&p.path, &p.name).description(&p.path))
+            .collect();
+
+        let title = format!("Attach Projects to Project View — {}", basename(&resolved.root));
+        let Some(selected) = host::pick_many(&title, &items)? else {
+            return Ok(None);
+        };
+        if selected.is_empty() {
+            return Ok(None);
+        }
+
+        let mut attached = 0usize;
+        for path in &selected {
+            if !self.attach_folder_to_project_view(path)? {
+                return Ok(None);
+            }
+            attached += 1;
+        }
+
+        host::refresh_view(VIEW_ID);
+        self.try_background_sync_links(ctx);
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!("Attached {attached} project(s) into the Project panel."),
+        );
+        Ok(Some(attached.to_string()))
+    }
+
+    fn cmd_open_native_workspace(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+
+        if native.is_container() {
+            self.execute_ide_action("workspace.manage", None, "open Manage Workspace")?;
+            return Ok(Some(project_root));
+        }
+
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        if has_container_workspace_at(&resolved.root) {
+            host::open_project(&resolved.root, false)?;
+            return Ok(Some(resolved.root));
+        }
+
+        let choices = vec![
+            PickItem::new("new-isolated", "New Isolated Workspace… (Recommended)")
+                .description(&format!(
+                    "Create `{}/<name>` with symlinks so built-in Terminal opens cleanly with only its projects",
+                    settings.isolated_dir
+                )),
+            PickItem::new("create", "Open Native New Workspace Dialog…")
+                .description("Open OpenIDEA's built-in New Workspace dialog"),
+            PickItem::new("attach", "Attach Workspace Projects to Current Project View…")
+                .description("Stay in this window and mount sibling projects directly into the Project panel"),
+        ];
+
+        match host::pick("Integrate Workspace into Project View", &choices)? {
+            Some(c) if c == "new-isolated" => self.cmd_create_workspace(ctx),
+            Some(c) if c == "create" => {
+                self.execute_ide_action("workspace.create", None, "open New Workspace")?;
+                Ok(Some("workspace.create".into()))
+            }
+            Some(c) if c == "attach" => self.cmd_attach_all(ctx),
+            _ => Ok(None),
+        }
+    }
+
+    fn cmd_add_project(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let Some(chosen) = host::pick_directory("Add Project to Workspace", Some(&resolved.root))? else {
+            return Ok(None);
+        };
+        let norm = normalize_path(&chosen).to_owned();
+        state::add_project(&resolved.root, &norm);
+
+        let mut attached = false;
+        if settings.auto_attach_added && !native.is_mounted(&norm, &project_root) {
+            attached = self.attach_folder_to_project_view(&norm)?;
+        }
+
+        host::refresh_view(VIEW_ID);
+        self.try_background_sync_links(ctx);
+        let _ = host::reveal_view(VIEW_ID);
+        let suffix = if attached {
+            " and attached it to the Project panel"
+        } else {
+            ""
+        };
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!(
+                "Added `{}` to workspace `{}`{suffix}.",
+                basename(&norm),
+                basename(&resolved.root)
+            ),
+        );
+        Ok(Some(norm))
+    }
+
+    fn cmd_set_workspace_root(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let current = self.resolve_workspace(&project_root, &native, &settings);
+
+        let Some(chosen) = host::pick_directory("Select Workspace Root Directory", Some(&current.root))? else {
+            return Ok(None);
+        };
+        let norm = normalize_path(&chosen).to_owned();
+        state::set_custom_root(&project_root, &norm);
+        host::refresh_view(VIEW_ID);
+        self.try_background_sync_links(ctx);
+        let _ = host::reveal_view(VIEW_ID);
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!("Workspace root set to `{norm}`."),
+        );
+        Ok(Some(norm))
+    }
+
+    fn cmd_reset_workspace(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let current = self.resolve_workspace(&project_root, &native, &settings);
+        state::reset_workspace(&project_root, &current.root);
+        host::refresh_view(VIEW_ID);
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            "Reset custom workspace root and restored hidden projects.",
+        );
+        Ok(None)
+    }
+
+    fn cmd_view_reveal_project(&self, arg: Option<&str>) -> Result<Option<String>, Error> {
+        let Some(key) = arg else { return Ok(None) };
+        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
+        host::select_in_project_view(NATIVE_PROJECT_VIEW_ID, path, Some(true))?;
+        Ok(Some(path.to_owned()))
+    }
+
+    fn cmd_view_attach_project(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        let Some(key) = arg else { return Ok(None) };
+        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
+        if self.attach_folder_to_project_view(path)? {
+            self.try_background_sync_links(ctx);
+            return Ok(Some(path.to_owned()));
+        }
+        Ok(None)
+    }
+
+    fn cmd_view_detach_project(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        let Some(key) = arg else { return Ok(None) };
+        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
+        let (project, project_root) = self.active_project(ctx)?;
+        let native = read_native_mode(&project, &project_root);
+
+        if !native.is_container() && normalize_path(path) == normalize_path(&project_root) {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                "Cannot detach the primary project from its own window. Open the parent folder as a native Container Workspace to manage all projects equally.",
+            );
+            return Ok(None);
+        }
+
+        let action = native.detach_action();
+        if self.execute_ide_action(action, Some(path), "detach a project from the Project panel")? {
+            host::refresh_view(VIEW_ID);
+            self.try_background_sync_links(ctx);
+            return Ok(Some(path.to_owned()));
+        }
+        Ok(None)
+    }
+
+    fn cmd_view_open_project(&self, arg: Option<&str>, new_window: bool) -> Result<Option<String>, Error> {
+        let Some(key) = arg else { return Ok(None) };
+        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
+        host::open_project(path, new_window)?;
+        Ok(Some(path.to_owned()))
+    }
+
+    fn cmd_view_open_terminal(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        let Some(key) = arg else { return Ok(None) };
+        let Some((kind, path)) = parse_item_key(key) else { return Ok(None) };
+        if kind == "root" {
+            return self.cmd_open_terminal(ctx);
+        }
+        if self.open_terminal_at(path)? {
+            return Ok(Some(path.to_owned()));
+        }
+        Ok(None)
+    }
+
+    fn cmd_remove_project(&self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        let Some(key) = arg else { return Ok(None) };
+        let Some((kind, path)) = parse_item_key(key) else { return Ok(None) };
+        if kind != "project" && kind != "added" {
+            return Ok(None);
+        }
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let removed = state::remove_or_hide_project(&resolved.root, path, kind == "added");
+        host::refresh_view(VIEW_ID);
+        let verb = if removed { "Removed" } else { "Hidden" };
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!("{verb} `{}` from workspace view.", basename(path)),
+        );
+        Ok(Some(path.to_owned()))
+    }
+
+    fn cmd_switch_project(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        if entries.is_empty() {
+            let msg = if fs_denied {
+                "Grant optional `fs.read:~/` or add projects in the Workspace panel first."
+            } else {
+                "No projects found in this workspace."
+            };
+            host::notify(NotificationLevel::Info, "Workspace", msg);
+            return Ok(None);
+        }
+
+        let items: Vec<PickItem> = entries
+            .iter()
+            .map(|p| {
+                let mut desc = p.path.clone();
+                if p.is_mounted {
+                    desc = format!("(in Project) {desc}");
+                }
+                PickItem::new(&p.path, &p.name).description(&desc)
+            })
+            .collect();
+
+        let title = format!("Switch Project — {}", basename(&resolved.root));
+        if let Some(chosen) = host::pick(&title, &items)? {
+            if native.is_mounted(&chosen, &project_root) && !settings.open_in_new_window {
+                host::select_in_project_view(NATIVE_PROJECT_VIEW_ID, &chosen, Some(true))?;
+            } else {
+                host::open_project(&chosen, settings.open_in_new_window)?;
+            }
+            return Ok(Some(chosen));
+        }
+        Ok(None)
+    }
+
+    fn cmd_project_terminal(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        let (entries, _fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+
+        let mut items = Vec::with_capacity(entries.len() + 1);
+        items.push(
+            PickItem::new(&resolved.root, &format!("{} (workspace root)", basename(&resolved.root)))
+                .description(&resolved.root),
+        );
+        for p in &entries {
+            let label = if p.is_current {
+                format!("{} (current)", p.name)
+            } else {
+                p.name.clone()
+            };
+            items.push(PickItem::new(&p.path, &label).description(&p.path));
+        }
+
+        if let Some(chosen) = host::pick("Open Terminal in Project", &items)?
+            && self.open_terminal_at(&chosen)?
+        {
+            return Ok(Some(chosen));
+        }
+        Ok(None)
+    }
+
+    fn cmd_git_status(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let repos: Vec<&ProjectEntry> = entries.iter().filter(|p| p.is_git || fs_denied).collect();
+        if repos.is_empty() {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace: Git Status",
+                &format!("No Git repositories found under `{}`.", resolved.root),
+            );
+            return Ok(None);
+        }
+
+        let task = host::begin_task("Workspace: Git Status", true);
+        let total = repos.len() as u32;
+        let mut rows = Vec::with_capacity(repos.len());
+
+        for (i, repo) in repos.iter().enumerate() {
+            if task.is_cancelled() {
+                break;
+            }
+            task.report(i as u32, Some(total), Some(&repo.name));
+            match project.run_process("git", &status_args(&repo.path), None) {
+                Ok(out) if out.status == Some(0) => {
+                    let parsed = parse_status(&out.stdout);
+                    let inline = format!("{} · {}", parsed.branch, parsed.changes_label());
+                    self.git_summaries.insert(normalize_path(&repo.path).to_owned(), inline);
+                    rows.push((repo.name.clone(), Ok(parsed)));
+                }
+                Ok(out) => {
+                    let msg = if !out.stderr.trim().is_empty() {
+                        out.stderr
+                    } else {
+                        format!("git exited with {:?}", out.status)
+                    };
+                    rows.push((repo.name.clone(), Err(msg)));
+                }
+                Err(Error::Denied(_)) => {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Workspace: Git Permission Required",
+                        "Grant optional `process:git` in Settings › Plugins › Workspace to run batch Git commands.",
+                    );
+                    return Ok(None);
+                }
+                Err(e) => {
+                    rows.push((repo.name.clone(), Err(e.to_string())));
+                }
+            }
+        }
+        task.report(rows.len() as u32, Some(total), Some("Done"));
+        host::refresh_view(VIEW_ID);
+
+        let report = format_status_table(&resolved.root, &rows);
+        write_output(&report)?;
+
+        let dirty = rows.iter().filter(|(_, r)| matches!(r, Ok(s) if !s.is_clean())).count();
+        let errors = rows.iter().filter(|(_, r)| r.is_err()).count();
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace: Git Status",
+            &format!(
+                "Checked {} repos: {} dirty, {} errors. See Output › Workspace.",
+                rows.len(),
+                dirty,
+                errors
+            ),
+        );
+        Ok(Some(report))
+    }
+
+    fn cmd_git_pull(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let repos: Vec<&ProjectEntry> = entries.iter().filter(|p| p.is_git || fs_denied).collect();
+        if repos.is_empty() {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace: Git Pull",
+                &format!("No Git repositories found under `{}`.", resolved.root),
+            );
+            return Ok(None);
+        }
+
+        let confirmed = host::confirm(
+            "Workspace: Git Pull",
+            &format!(
+                "Run `git pull --ff-only` in {} repositories under `{}`?",
+                repos.len(),
+                resolved.root
+            ),
+        )?;
+        if !confirmed {
+            return Ok(None);
+        }
+
+        let task = host::begin_task("Workspace: Git Pull", true);
+        let total = repos.len() as u32;
+        let mut rows = Vec::with_capacity(repos.len());
+
+        for (i, repo) in repos.iter().enumerate() {
+            if task.is_cancelled() {
+                break;
+            }
+            task.report(i as u32, Some(total), Some(&repo.name));
+            match project.run_process("git", &pull_args(&repo.path), None) {
+                Ok(out) => {
+                    rows.push((
+                        repo.name.clone(),
+                        PullOutcome::from_output(out.status, &out.stdout, &out.stderr),
+                    ));
+                }
+                Err(Error::Denied(_)) => {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Workspace: Git Permission Required",
+                        "Grant optional `process:git` in Settings › Plugins › Workspace to run batch Git commands.",
+                    );
+                    return Ok(None);
+                }
+                Err(e) => {
+                    rows.push((repo.name.clone(), PullOutcome::Failed(e.to_string())));
+                }
+            }
+        }
+        task.report(rows.len() as u32, Some(total), Some("Done"));
+
+        let report = format_pull_report(&resolved.root, &rows);
+        write_output(&report)?;
+
+        let updated = rows.iter().filter(|(_, o)| matches!(o, PullOutcome::Updated(_))).count();
+        let failed = rows.iter().filter(|(_, o)| matches!(o, PullOutcome::Failed(_))).count();
+        let level = if failed > 0 {
+            NotificationLevel::Warning
+        } else {
+            NotificationLevel::Info
+        };
+        host::notify(
+            level,
+            "Workspace: Git Pull",
+            &format!(
+                "Pulled {} repos: {} updated, {} failed. See Output › Workspace.",
+                rows.len(),
+                updated,
+                failed
+            ),
+        );
+        Ok(Some(report))
+    }
+
+    fn cmd_show_info(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+
+        let mode_str = match &native {
+            NativeMode::Container { name, members } => {
+                format!("Native Container Workspace `{name}` ({} members)", members.len())
+            }
+            NativeMode::Attached { members, .. } => {
+                format!("Primary project with {} attached root(s)", members.len().saturating_sub(1))
+            }
+            NativeMode::Single => "Single project".to_owned(),
+        };
+
+        let projection_info = match self.compute_projection(&resolved, &project_root, &native, &settings) {
+            Some(plan) => format!("{} ({} symlink(s))", plan.dir, plan.links.len()),
+            None => format!("{} (direct physical root)", resolved.root),
+        };
+
+        let mut out = format!(
+            "=== Workspace Info ===\n\
+             Workspace root : {}\n\
+             Resolution     : {} (marker: {})\n\
+             Native mode    : {}\n\
+             Terminal dir   : {}\n\
+             Active project : {}\n\n",
+            resolved.root,
+            resolved.source.label(),
+            settings.marker,
+            mode_str,
+            projection_info,
+            project_root
+        );
+
+        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        if fs_denied {
+            out.push_str(
+                "Note: `fs.read:~/` is not granted — showing only active, mounted, and manually added projects.\n\n",
+            );
+        }
+
+        if entries.is_empty() {
+            out.push_str("Projects: (none detected)\n");
+        } else {
+            out.push_str(&format!("Projects ({}):\n", entries.len()));
+            let name_w = entries.iter().map(|p| p.name.len()).max().unwrap_or(4);
+            for p in &entries {
+                let mark = if p.is_current {
+                    "*"
+                } else if p.is_mounted {
+                    "+"
+                } else {
+                    " "
+                };
+                let mut tags = p.markers.clone();
+                if p.is_mounted {
+                    tags.push("in Project".into());
+                } else if p.is_added {
+                    tags.push("added".into());
+                }
+                let tag_str = if tags.is_empty() {
+                    String::from("-")
+                } else {
+                    tags.join(", ")
+                };
+                out.push_str(&format!(
+                    " {mark} {:<name_w$}  [{}]  {}\n",
+                    p.name, tag_str, p.path
+                ));
+            }
+        }
+
+        write_output(&out)?;
+        Ok(Some(out))
+    }
+}
+
+fn sync_container_terminal_setting(project: &Project, dir: &str) {
+    let existing = project.read_file(SETTINGS_FILE).unwrap_or_default();
+    if let Some(updated) = upsert_terminal_start_directory(&existing, dir) {
+        let _ = project.write_file(SETTINGS_FILE, &updated);
+    }
+}
+
+fn write_output(text: &str) -> Result<(), Error> {
+    host::output_clear(OUTPUT_CHANNEL)?;
+    host::output_append(OUTPUT_CHANNEL, text)?;
+    let _ = host::output_reveal(OUTPUT_CHANNEL);
+    Ok(())
+}
+
+register_plugin!(WorkspacePlugin, views);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::ProcessOutput;
+    use openidea_plugin::mock::MockHost;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn setup_workspace_host() -> MockHost {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:git",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/projects/app-a"));
+        host.add_external_file("/Users/alice/projects/.openidea-workspace", "");
+        host.add_external_file("/Users/alice/projects/app-a/Cargo.toml", "[package]");
+        host.add_external_file("/Users/alice/projects/app-a/.git/HEAD", "ref: refs/heads/main");
+        host.add_external_file("/Users/alice/projects/app-b/package.json", "{}");
+        host.add_external_file("/Users/alice/projects/app-b/.git/HEAD", "ref: refs/heads/main");
+        host.add_external_file("/Users/alice/projects/scratch/notes.txt", "hello");
+        host
+    }
+
+    #[test]
+    fn open_workspace_reveals_sidebar_view() {
+        let host = setup_workspace_host();
+        let mut plugin = WorkspacePlugin::default();
+        plugin.run_command("open-workspace", &host.invocation(), None).unwrap();
+        assert_eq!(host.revealed_views(), vec![VIEW_ID]);
+        assert_eq!(host.refreshed_views(), vec![VIEW_ID]);
+    }
+
+    #[test]
+    fn view_renders_mounted_and_unmounted_projects() {
+        let host = setup_workspace_host();
+        let mut plugin = WorkspacePlugin::default();
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+
+        assert_eq!(view.toolbar.len(), 7);
+        assert_eq!(view.toolbar[0].id, "add-project");
+        assert_eq!(view.toolbar[1].id, "attach-all");
+        assert_eq!(view.toolbar[2].id, "open-native-workspace");
+
+        let Body::Tree(items) = view.body else {
+            panic!("expected Tree body");
+        };
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].key, "root:/Users/alice/projects");
+        // app-a is current project -> mounted
+        assert_eq!(items[1].key, "mounted:/Users/alice/projects/app-a");
+        assert_eq!(items[1].icon.as_deref(), Some("project-rust"));
+        assert!(items[1].detail.as_deref().unwrap_or("").contains("in Project"));
+        // app-b is unmounted sibling
+        assert_eq!(items[2].key, "project:/Users/alice/projects/app-b");
+        assert_eq!(items[2].icon.as_deref(), Some("project-node"));
+
+        // Collapsing root hides children and marks root expanded = false; expanding restores them.
+        plugin
+            .handle(VIEW_ID, ViewEvent::Collapse("root:/Users/alice/projects".into()), &host.invocation())
+            .unwrap();
+        let collapsed_view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let Body::Tree(collapsed_items) = collapsed_view.body else { panic!("expected Tree") };
+        assert_eq!(collapsed_items.len(), 1);
+        assert!(collapsed_items[0].expandable && !collapsed_items[0].expanded);
+
+        plugin
+            .handle(VIEW_ID, ViewEvent::Expand("root:/Users/alice/projects".into()), &host.invocation())
+            .unwrap();
+        let expanded_view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let Body::Tree(expanded_items) = expanded_view.body else { panic!("expected Tree") };
+        assert_eq!(expanded_items.len(), 3);
+        assert!(expanded_items[0].expanded);
+    }
+
+    #[test]
+    fn container_workspace_stays_at_project_root_and_marks_members_mounted() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/projects"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"MyProjects","projects":["/Users/alice/projects/app-a","/Users/alice/projects/app-b"]}"#,
+        );
+        host.add_external_file("/Users/alice/projects/app-a/Cargo.toml", "");
+        host.add_external_file("/Users/alice/projects/app-b/go.mod", "");
+
+        let mut plugin = WorkspacePlugin::default();
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let Body::Tree(items) = view.body else { panic!("expected Tree") };
+        assert_eq!(items[0].key, "root:/Users/alice/projects");
+        assert_eq!(items[0].label, "MyProjects");
+        assert!(items[0].detail.as_deref().unwrap_or("").contains("OpenIDEA workspace"));
+        assert_eq!(items[1].key, "mounted:/Users/alice/projects/app-a");
+        assert_eq!(items[2].key, "mounted:/Users/alice/projects/app-b");
+
+        let status = host.status_items();
+        let item = status.get(STATUS_ITEM_ID).expect("dynamic status bar item");
+        assert_eq!(item.text, "Workspace: MyProjects (2)");
+    }
+
+    #[test]
+    fn add_project_auto_attaches_to_project_view() {
+        let host = setup_workspace_host();
+        host.add_external_file("/Users/alice/other/extra-lib/go.mod", "module extra");
+        host.answer_next_prompt(Some(&["/Users/alice/other/extra-lib"]));
+
+        let attached: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let attached_ref = Rc::clone(&attached);
+        host.on_command("project.attachFolder", move |arg| {
+            attached_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        let added = plugin.run_command("add-project", &host.invocation(), None).unwrap();
+        assert_eq!(added.as_deref(), Some("/Users/alice/other/extra-lib"));
+        assert_eq!(*attached.borrow(), vec![Some("/Users/alice/other/extra-lib".into())]);
+    }
+
+    #[test]
+    fn attach_all_mounts_selected_siblings() {
+        let host = setup_workspace_host();
+        host.answer_next_prompt(Some(&["/Users/alice/projects/app-b"]));
+
+        let attached: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let attached_ref = Rc::clone(&attached);
+        host.on_command("project.attachFolder", move |arg| {
+            attached_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        let count = plugin.run_command("attach-all", &host.invocation(), None).unwrap();
+        assert_eq!(count.as_deref(), Some("1"));
+        assert_eq!(*attached.borrow(), vec![Some("/Users/alice/projects/app-b".into())]);
+    }
+
+    #[test]
+    fn detach_project_dispatches_right_action_for_attached_and_container_modes() {
+        // Attached mode -> project.detach
+        {
+            let host = setup_workspace_host();
+            host.add_file(
+                WORKSPACE_FILE,
+                r#"{"version":1,"name":"app-a","projects":["/Users/alice/projects/app-a","/Users/alice/projects/app-b"]}"#,
+            );
+            let detached: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+            let dref = Rc::clone(&detached);
+            host.on_command("project.detach", move |arg| {
+                dref.borrow_mut().push(arg.map(str::to_owned));
+                Ok(None)
+            });
+
+            let mut plugin = WorkspacePlugin::default();
+            plugin
+                .run_command("view-detach-project", &host.invocation(), Some("mounted:/Users/alice/projects/app-b"))
+                .unwrap();
+            assert_eq!(*detached.borrow(), vec![Some("/Users/alice/projects/app-b".into())]);
+        }
+
+        // Container mode -> workspace.removeProject
+        {
+            let host = MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
+            host.set_project_root(Some("/Users/alice/projects"));
+            host.add_file(
+                WORKSPACE_FILE,
+                r#"{"version":1,"name":"projects","projects":["/Users/alice/projects/app-a"]}"#,
+            );
+            let removed: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+            let rref = Rc::clone(&removed);
+            host.on_command("workspace.removeProject", move |arg| {
+                rref.borrow_mut().push(arg.map(str::to_owned));
+                Ok(None)
+            });
+
+            let mut plugin = WorkspacePlugin::default();
+            plugin
+                .run_command("view-detach-project", &host.invocation(), Some("mounted:/Users/alice/projects/app-a"))
+                .unwrap();
+            assert_eq!(*removed.borrow(), vec![Some("/Users/alice/projects/app-a".into())]);
+        }
+    }
+
+    #[test]
+    fn activating_mounted_reveals_in_project_view_and_unmounted_attaches() {
+        let host = setup_workspace_host();
+        let attached: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let aref = Rc::clone(&attached);
+        host.on_command("project.attachFolder", move |arg| {
+            aref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Activate("mounted:/Users/alice/projects/app-a".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(
+            host.project_view_selections(),
+            vec![("project".into(), "/Users/alice/projects/app-a".into(), true)]
+        );
+
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Activate("project:/Users/alice/projects/app-b".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(*attached.borrow(), vec![Some("/Users/alice/projects/app-b".into())]);
+    }
+
+    #[test]
+    fn open_native_workspace_handles_existing_container_and_create_flow() {
+        // When parent already has container workspace.json -> opens it directly
+        {
+            let host = setup_workspace_host();
+            host.add_external_file(
+                "/Users/alice/projects/.openidea/workspace.json",
+                r#"{"version":1,"name":"projects","projects":["/Users/alice/projects/app-a"]}"#,
+            );
+            let mut plugin = WorkspacePlugin::default();
+            let res = plugin
+                .run_command("open-native-workspace", &host.invocation(), None)
+                .unwrap();
+            assert_eq!(res.as_deref(), Some("/Users/alice/projects"));
+            assert_eq!(host.opened_projects(), vec![("/Users/alice/projects".into(), false)]);
+        }
+
+        // When no container exists -> picker chooses "create" -> runs workspace.create
+        {
+            let host = setup_workspace_host();
+            host.answer_next_prompt(Some(&["create"]));
+            let created = Rc::new(RefCell::new(false));
+            let cref = Rc::clone(&created);
+            host.on_command("workspace.create", move |_| {
+                *cref.borrow_mut() = true;
+                Ok(None)
+            });
+
+            let mut plugin = WorkspacePlugin::default();
+            plugin
+                .run_command("open-native-workspace", &host.invocation(), None)
+                .unwrap();
+            assert!(*created.borrow());
+        }
+
+        // When already inside container workspace -> runs workspace.manage
+        {
+            let host = MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
+            host.set_project_root(Some("/Users/alice/projects"));
+            host.add_file(
+                WORKSPACE_FILE,
+                r#"{"version":1,"name":"projects","projects":["/Users/alice/projects/app-a"]}"#,
+            );
+            let managed = Rc::new(RefCell::new(false));
+            let mref = Rc::clone(&managed);
+            host.on_command("workspace.manage", move |_| {
+                *mref.borrow_mut() = true;
+                Ok(None)
+            });
+
+            let mut plugin = WorkspacePlugin::default();
+            plugin
+                .run_command("open-native-workspace", &host.invocation(), None)
+                .unwrap();
+            assert!(*managed.borrow());
+        }
+    }
+
+    #[test]
+    fn open_terminal_invokes_terminal_open_at_workspace_root() {
+        let host = setup_workspace_host();
+        let called: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let called_ref = Rc::clone(&called);
+        host.on_command("terminal.openAt", move |arg| {
+            called_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        let out = plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
+
+        assert_eq!(out.as_deref(), Some("/Users/alice/projects"));
+        assert_eq!(*called.borrow(), vec![Some("/Users/alice/projects".into())]);
+        assert!(host.notifications().is_empty());
+    }
+
+    #[test]
+    fn open_terminal_fallback_notifies_only_once() {
+        let host = MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
+        host.set_project_root(Some("/Users/alice/projects/app-a"));
+        host.on_command("terminal.openAt", |_| Ok(None));
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+        plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+
+        assert_eq!(host.notifications().len(), 1);
+        assert!(host.notifications()[0].body.contains(".openidea-workspace"));
+        assert_eq!(host.storage().get(FALLBACK_HINT_KEY).map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn open_terminal_degrades_gracefully_without_ide_commands() {
+        let host = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        host.set_project_root(Some("/Users/alice/projects/app-a"));
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+
+        assert_eq!(host.notifications().len(), 1);
+        assert!(host.notifications()[0].body.contains("ide.commands"));
+    }
+
+    #[test]
+    fn switch_project_opens_selected_project() {
+        let host = setup_workspace_host();
+        host.set_setting("openInNewWindow", "true");
+        host.answer_next_prompt(Some(&["/Users/alice/projects/app-b"]));
+
+        let mut plugin = WorkspacePlugin::default();
+        let out = plugin
+            .run_command("switch-project", &host.invocation(), None)
+            .unwrap();
+
+        assert_eq!(out.as_deref(), Some("/Users/alice/projects/app-b"));
+        assert_eq!(host.opened_projects(), vec![("/Users/alice/projects/app-b".into(), true)]);
+    }
+
+    #[test]
+    fn git_status_writes_table_and_updates_tree_details() {
+        let host = setup_workspace_host();
+        host.on_process("git", |args, _| {
+            let dir = args.get(1).map(String::as_str).unwrap_or("");
+            let stdout = if dir.ends_with("app-a") {
+                "## main...origin/main [ahead 1]\n M src/lib.rs\n"
+            } else {
+                "## develop...origin/develop\n"
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.run_command("git-status", &host.invocation(), None).unwrap();
+
+        let output = host.output();
+        let text = output.get(OUTPUT_CHANNEL).expect("Workspace output channel");
+        assert!(text.contains("app-a"));
+        assert!(text.contains("app-b"));
+        assert!(text.contains("+1"));
+        assert!(text.contains("1 modified"));
+        assert!(text.contains("clean"));
+
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let Body::Tree(items) = view.body else { panic!("expected Tree") };
+        assert!(items[1].detail.as_deref().unwrap_or("").contains("main · 1 modified"));
+    }
+
+    #[test]
+    fn git_pull_respects_confirmation_and_runs_ff_only() {
+        let host = setup_workspace_host();
+        host.answer_next_prompt(Some(&["ok"]));
+        host.on_process("git", |args, _| {
+            assert!(args.contains(&"pull".to_owned()));
+            assert!(args.contains(&"--ff-only".to_owned()));
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "Already up to date.\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.run_command("git-pull", &host.invocation(), None).unwrap();
+
+        let output = host.output();
+        let text = output.get(OUTPUT_CHANNEL).expect("Workspace output channel");
+        assert!(text.contains("0 updated, 2 up to date, 0 failed"));
+    }
+
+    #[test]
+    fn show_info_outputs_workspace_summary() {
+        let host = setup_workspace_host();
+        let mut plugin = WorkspacePlugin::default();
+        plugin.run_command("show-info", &host.invocation(), None).unwrap();
+
+        let output = host.output();
+        let text = output.get(OUTPUT_CHANNEL).expect("Workspace output channel");
+        assert!(text.contains("Workspace root : /Users/alice/projects"));
+        assert!(text.contains("marker file"));
+        assert!(text.contains("* app-a"));
+        assert!(text.contains("  app-b"));
+        assert!(!text.contains("scratch"));
+    }
+
+    #[test]
+    fn open_terminal_in_shared_container_workspace_uses_isolated_symlink_dir() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/projects"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"taurusdb","projects":["/Users/alice/projects/blog","/Users/alice/projects/skillset"]}"#,
+        );
+        // Physical ~/projects also has unrelated folders (pi-harness, workspace-plugin)
+        host.add_external_file("/Users/alice/projects/blog/README.md", "");
+        host.add_external_file("/Users/alice/projects/skillset/README.md", "");
+        host.add_external_file("/Users/alice/projects/pi-harness/README.md", "");
+        host.add_external_file("/Users/alice/projects/workspace-plugin/Cargo.toml", "");
+
+        let sh_args: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let sh_ref = Rc::clone(&sh_args);
+        host.on_process("sh", move |args, _| {
+            sh_ref.borrow_mut().push(args.to_vec());
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/.openidea/workspaces/taurusdb\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let opened_term: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let term_ref = Rc::clone(&opened_term);
+        host.on_command("terminal.openAt", move |arg| {
+            term_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        let dir = plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(dir, "/Users/alice/.openidea/workspaces/taurusdb");
+        assert_eq!(*opened_term.borrow(), vec![Some(dir.clone())]);
+
+        let recorded = sh_args.borrow();
+        assert_eq!(recorded.len(), 1);
+        // Positional args after `_`: <ws_root> <iso_dir> "blog" <blog_path> "skillset" <skillset_path>
+        assert_eq!(recorded[0][3], "/Users/alice/projects");
+        assert_eq!(recorded[0][4], "~/.openidea/workspaces/taurusdb");
+        assert_eq!(&recorded[0][5..], &[
+            "blog".to_owned(),
+            "/Users/alice/projects/blog".to_owned(),
+            "skillset".to_owned(),
+            "/Users/alice/projects/skillset".to_owned(),
+        ]);
+
+        // Also synced [terminal] startDirectory in .openidea/settings.toml so built-in Terminal opens there too.
+        let settings_text = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        assert!(settings_text.contains("startDirectory = \"/Users/alice/.openidea/workspaces/taurusdb\""));
+    }
+
+    #[test]
+    fn open_terminal_in_standalone_container_syncs_in_place() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/workspaces/taurus"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"taurus","projects":["/Users/alice/projects/blog","/Users/alice/projects/skillset"]}"#,
+        );
+
+        host.on_process("sh", |args, _| {
+            assert_eq!(args[3], "/Users/alice/workspaces/taurus");
+            assert_eq!(args[4], "/Users/alice/workspaces/taurus");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/workspaces/taurus\n".into(),
+                stderr: String::new(),
+            })
+        });
+        host.on_command("terminal.openAt", |_| Ok(None));
+
+        let mut plugin = WorkspacePlugin::default();
+        let dir = plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(dir.as_deref(), Some("/Users/alice/workspaces/taurus"));
+    }
+
+    #[test]
+    fn create_workspace_generates_named_folder_with_symlinks_and_opens_it() {
+        let host = setup_workspace_host();
+        let host = host.with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        // Prompt 1: input("New Workspace Name") -> "taurus"
+        host.answer_next_prompt(Some(&["taurus"]));
+        // Prompt 2: pick_many -> app-a, app-b
+        host.answer_next_prompt(Some(&["/Users/alice/projects/app-a", "/Users/alice/projects/app-b"]));
+
+        let captured_stdin: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let stdin_ref = Rc::clone(&captured_stdin);
+        host.on_process("sh", move |args, stdin| {
+            assert_eq!(args[3], "~/.openidea/workspaces/taurus");
+            assert_eq!(args[4], "app-a");
+            assert_eq!(args[6], "app-b");
+            *stdin_ref.borrow_mut() = stdin.map(str::to_owned);
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/.openidea/workspaces/taurus\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        let created = plugin
+            .run_command("create-workspace", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(created.as_deref(), Some("/Users/alice/.openidea/workspaces/taurus"));
+        assert_eq!(
+            host.opened_projects(),
+            vec![("/Users/alice/.openidea/workspaces/taurus".into(), false)]
+        );
+        let json = captured_stdin.borrow().clone().expect("workspace.json stdin");
+        assert!(json.contains("\"name\": \"taurus\""));
+        assert!(json.contains("/Users/alice/projects/app-a"));
+        assert!(json.contains("/Users/alice/projects/app-b"));
+    }
+
+    #[test]
+    fn activate_and_files_changed_auto_sync_workspace_settings() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/workspace"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"taurus","projects":["/Users/alice/projects/blog"]}"#,
+        );
+        host.on_process("sh", |args, _| {
+            assert_eq!(args[3], "/Users/alice/workspace");
+            assert_eq!(args[4], "~/.openidea/workspaces/taurus");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/.openidea/workspaces/taurus\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.activate(&host.context("youweichen.workspace")).unwrap();
+
+        let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        assert!(settings.contains("startDirectory = \"/Users/alice/.openidea/workspaces/taurus\""));
+        assert_eq!(host.process_runs().len(), 1);
+
+        // Non-force wakeup event with same fingerprint is an O(1) no-op (does not re-run sh).
+        plugin.handle_events(&[Event::EditorFocused(None)], &host.invocation());
+        assert_eq!(host.process_runs().len(), 1);
+
+        // Simulate workspace.json updated via Manage Workspace… -> forces re-sync!
+        plugin.handle_events(
+            &[Event::FilesChanged(openidea_plugin::FilesChanged {
+                modified: vec!["/Users/alice/workspace/.openidea/workspace.json".into()],
+                ..Default::default()
+            })],
+            &host.invocation(),
+        );
+        assert_eq!(host.process_runs().len(), 2);
+        assert_eq!(host.refreshed_views(), vec![VIEW_ID]);
+    }
+
+    #[test]
+    fn open_terminal_falls_back_when_process_sh_denied() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/projects"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"blog-ws","projects":["/Users/alice/projects/blog"]}"#,
+        );
+        host.add_external_file("/Users/alice/projects/blog/README.md", "");
+
+        let opened: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let oref = Rc::clone(&opened);
+        host.on_command("terminal.openAt", move |arg| {
+            oref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        let dir = plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+        assert_eq!(dir.as_deref(), Some("/Users/alice/projects"));
+        assert_eq!(*opened.borrow(), vec![Some("/Users/alice/projects".into())]);
+        assert!(host.notifications().iter().any(|n| n.body.contains("process:sh")));
+    }
+}
