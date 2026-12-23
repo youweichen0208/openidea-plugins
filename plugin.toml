@@ -1,12 +1,12 @@
 id = "youweichen.workspace"
 name = "Workspace"
-version = "0.1.2"
+version = "0.1.3"
 description = "Integrate multi-project workspaces into OpenIDEA's Project panel, manage projects from a dedicated sidebar, and open a terminal at the workspace root."
 authors = ["Youwei Chen"]
 homepage = "https://github.com/youweichen0208/openidea-workspace-plugin"
 license = "MIT"
 description-file = "README.md"
-change-notes = "0.1.2 — Automatically wake and sync newly created/opened Windows workspaces (on-event:settings-changed, project-closed, file-opened), handle Restricted Mode / Project Trust without false permission warnings, extend Windows PowerShell timeout to 60s background budget, add one-click Open Permissions notification action, and show link-sync diagnostics in Show Info and the Workspace sidebar."
+change-notes = "0.1.3 — Move process:powershell and process:sh to required capabilities so Windows installs/upgrades bind powershell.exe automatically, materialize ~/.openidea/workspaces/<name> as a full OpenIDEA Container Workspace (.openidea/workspace.json + project junctions/symlinks), auto-switch generic workspace folders (e.g. D:\\workspace) so default Local terminal pwd = <name> and ls shows all configured projects, and filter mounted member roots in sync_all_open_workspaces."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.22"

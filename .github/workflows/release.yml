@@ -160,13 +160,10 @@ jobs:
 
           1. Download `${{ steps.meta.outputs.archive }}` from the **Assets** section below.
           2. In OpenIDEA, go to **Settings › Plugins › Install Plugin from Disk…** and select the downloaded `.oiplugin` file.
-             *(Note: community packages are unsigned; confirm the prompt to proceed.)*
+             *(Note: community packages are unsigned; click **Install** on the confirmation prompt — `process:powershell` on Windows and `process:sh` on macOS/Linux are automatically approved and bound without extra Settings steps.)*
           3. Reload or restart OpenIDEA when prompted.
-          4. **Important — Enable the optional shell capability** in **Settings › Plugins › Workspace** *(OpenIDEA leaves optional high-risk permissions unchecked by default on install/upgrade)*:
-             - **Windows**: `process:powershell`
-             - **macOS / Linux**: `process:sh`
 
-          > **Note for OpenIDEA v0.1.61**: Standalone workspaces (e.g. `D:\workspace`) receive in-place junctions immediately so `ls` shows all member projects right away. To have newly opened `+` terminal tabs start directly inside `C:\Users\<user>\.openidea\workspaces\<name>`, press `Ctrl+Alt+Shift+T` (`⌥⇧⌘T`) or reopen the workspace once after `.openidea/settings.toml` is written (OpenIDEA **v0.1.62+** hot-reloads `.openidea/settings.toml` automatically).
+          > **How Named Workspace Terminals Work**: When an OpenIDEA Container Workspace lives in a generic folder whose name differs from your workspace name (e.g. `D:\workspace` named `my-ws`), the plugin materializes `C:\Users\<user>\.openidea\workspaces\my-ws` (with `.openidea/workspace.json` + NTFS directory junctions for every configured project) and switches the window there automatically (configurable via `autoSwitchNamedWorkspace`). Both the default `Local` terminal tab and `+` tabs then immediately open with `pwd` = `<name>` and `ls` listing all configured projects.
 
           ## Compatibility
 
