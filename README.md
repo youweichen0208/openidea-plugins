@@ -32,10 +32,10 @@ Priority order:
 
 ### From GitHub Releases (Recommended)
 
-1. Download `youweichen.workspace-0.1.0.oiplugin` from the [Releases](https://github.com/youweichen0208/openidea-workspace-plugin/releases) page.
+1. Download the latest `youweichen.workspace-<version>.oiplugin` (e.g. `youweichen.workspace-0.1.1.oiplugin`) from the [Releases](https://github.com/youweichen0208/openidea-workspace-plugin/releases) page.
 2. In OpenIDEA, open **Settings › Plugins › Install Plugin from Disk…** and select the downloaded `.oiplugin` file.
-   *(Note: `v0.1.0` is an unsigned community package, so OpenIDEA will show a standard confirmation prompt before installing.)*
-3. Reload or restart OpenIDEA when prompted.
+   *(Note: community packages are unsigned, so OpenIDEA will show a standard confirmation prompt before installing.)*
+3. Reload or restart OpenIDEA when prompted, then enable optional `process:powershell` (Windows) or `process:sh` (macOS/Linux) in **Settings › Plugins › Workspace** for isolated workspace terminals.
 
 > Requires OpenIDEA **v0.1.61+** (plugin API `^1.22`).
 

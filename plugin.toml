@@ -1,12 +1,12 @@
 id = "youweichen.workspace"
 name = "Workspace"
-version = "0.1.0"
+version = "0.1.1"
 description = "Integrate multi-project workspaces into OpenIDEA's Project panel, manage projects from a dedicated sidebar, and open a terminal at the workspace root."
 authors = ["Youwei Chen"]
 homepage = "https://github.com/youweichen0208/openidea-workspace-plugin"
 license = "MIT"
 description-file = "README.md"
-change-notes = "0.1.0 — Initial release: native Project panel integration, Workspace sidebar, isolated symlink terminals, and batch Git status/pull."
+change-notes = "0.1.1 — Windows native PowerShell NTFS directory junctions (no admin rights required), Unicode/Chinese workspace names, automatic [terminal] startDirectory sync for Container and Attached workspaces, and Windows path normalization."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.22"
