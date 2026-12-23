@@ -24,13 +24,6 @@
       "description": "When adding a folder via Workspace: Add Project Folder, immediately attach it to OpenIDEA's Project panel.",
       "default": true
     },
-    "projectClickAction": {
-      "type": "string",
-      "title": "Double-click unmounted project action",
-      "description": "Action when double-clicking a project in the Workspace panel that is not yet in the Project panel.",
-      "enum": ["attach", "open"],
-      "default": "attach"
-    },
     "isolatedTerminalMode": {
       "type": "string",
       "title": "Isolated symlink terminal directory",
