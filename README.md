@@ -11,7 +11,7 @@ Manage all isolated multi-project workspaces and their projects from OpenIDEA's 
 
 The sidebar lists only managed workspaces, with their projects nested beneath them. When there are more than 12 projects in total, workspaces start collapsed; manual expansion and collapse choices are preserved across refreshes. It focuses on workspace names, project names, project counts, and Git status. Workspaces use `.openidea/workspace.json` with project symlinks on macOS/Linux or directory junctions on Windows.
 
-Managed workspaces are stored under `~/.openidea/workspaces/<name>` by default. Deleting a workspace removes only its managed project links, manifest, and empty directories. Original projects are never deleted; deletion is refused if the directory contains real files or unexpected metadata.
+Managed workspaces are stored under `~/.openidea/workspaces/<name>` by default. Deleting a workspace removes only its managed project links, manifest, and empty directories. Original projects and additional metadata are never deleted; preserved content may leave the workspace directory in place.
 
 ## Installation
 

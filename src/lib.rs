@@ -917,8 +917,7 @@ impl WorkspacePlugin {
                 } else {
                     out.stderr.trim().to_owned()
                 };
-                host::notify(NotificationLevel::Warning, "Workspace: Delete Failed", &message);
-                Ok(None)
+                Err(Error::Failed(message))
             }
             Err(error) => {
                 host::notify(NotificationLevel::Warning, "Workspace: Delete Failed", &error.to_string());
@@ -3033,7 +3032,33 @@ mod tests {
         let calls = deleted.borrow();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0][3], "/Users/alice/workspaces/team");
-        assert!(calls[0][1].contains("Refusing to delete real file or directory"));
+    }
+
+    #[test]
+    fn delete_workspace_failure_is_reported_to_the_view() {
+        let host = setup_managed_workspace_host();
+        host.on_process("sh", |_, _| {
+            Ok(ProcessOutput {
+                status: Some(2),
+                stdout: String::new(),
+                stderr: "permission denied".into(),
+            })
+        });
+        host.answer_next_prompt(Some(&["ok"]));
+        let mut plugin = WorkspacePlugin::default();
+
+        let error = plugin
+            .run_command(
+                "delete-workspace",
+                &host.invocation(),
+                Some("root:/Users/alice/workspaces/team"),
+            )
+            .expect_err("delete failure must reach the Workspace view");
+
+        assert!(matches!(
+            error,
+            Error::Failed(message) if message == "permission denied"
+        ));
     }
 
     #[test]
