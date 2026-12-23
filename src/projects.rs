@@ -1,6 +1,6 @@
 //! Pure workspace project-discovery and merging logic (host-independent and unit-testable).
 
-use crate::root::{basename, join_path, normalize_path};
+use crate::root::{basename, join_path, normalize_path, path_key, paths_equal};
 use openidea_plugin::FileKind;
 use std::collections::BTreeSet;
 
@@ -113,7 +113,7 @@ pub fn discover_projects(
         }
 
         let path = join_path(root, &item.name);
-        let is_current = current.is_some_and(|c| normalize_path(&path) == c);
+        let is_current = current.is_some_and(|c| paths_equal(&path, c));
 
         let (matched, is_git) = probe_markers(&path, project_markers, fs);
         if !matched.is_empty() || is_current {
@@ -153,32 +153,33 @@ pub fn merge_projects(
     } else {
         current_project.map(normalize_path)
     };
-    let hidden: BTreeSet<&str> = hidden_paths.iter().map(|p| normalize_path(p)).collect();
-    let added_set: BTreeSet<&str> = added_paths.iter().map(|p| normalize_path(p)).collect();
-    let mut mounted_set: BTreeSet<&str> = native_members.iter().map(|p| normalize_path(p)).collect();
+    let hidden: BTreeSet<String> = hidden_paths.iter().map(|p| path_key(p)).collect();
+    let added_set: BTreeSet<String> = added_paths.iter().map(|p| path_key(p)).collect();
+    let mut mounted_set: BTreeSet<String> = native_members.iter().map(|p| path_key(p)).collect();
     if let Some(cur) = current {
-        mounted_set.insert(cur);
+        mounted_set.insert(path_key(cur));
     }
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
     for mut p in discovered {
-        let norm = normalize_path(&p.path).to_owned();
-        let is_mounted = mounted_set.contains(norm.as_str());
-        if hidden.contains(norm.as_str()) && !added_set.contains(norm.as_str()) && !is_mounted {
+        let key = path_key(&p.path);
+        let is_mounted = mounted_set.contains(&key);
+        if hidden.contains(&key) && !added_set.contains(&key) && !is_mounted {
             continue;
         }
-        p.is_added = added_set.contains(norm.as_str());
+        p.is_added = added_set.contains(&key);
         p.is_mounted = is_mounted;
-        p.is_current = current.is_some_and(|c| c == norm);
-        seen.insert(norm);
+        p.is_current = current.is_some_and(|c| paths_equal(c, &p.path));
+        seen.insert(key);
         out.push(p);
     }
 
     for raw in native_members {
         let norm = normalize_path(raw).to_owned();
-        if seen.contains(&norm) {
+        let key = path_key(&norm);
+        if seen.contains(&key) {
             continue;
         }
         let (matched, is_git) = probe_markers(&norm, project_markers, fs);
@@ -186,36 +187,37 @@ pub fn merge_projects(
             name: basename(&norm).to_owned(),
             path: norm.clone(),
             is_git,
-            is_current: current.is_some_and(|c| c == norm),
-            is_added: added_set.contains(norm.as_str()),
+            is_current: current.is_some_and(|c| paths_equal(c, &norm)),
+            is_added: added_set.contains(&key),
             is_mounted: true,
             markers: matched,
         });
-        seen.insert(norm);
+        seen.insert(key);
     }
 
     for raw in added_paths {
         let norm = normalize_path(raw).to_owned();
-        if seen.contains(&norm) {
+        let key = path_key(&norm);
+        if seen.contains(&key) {
             continue;
         }
         let (matched, is_git) = probe_markers(&norm, project_markers, fs);
-        let is_mounted = mounted_set.contains(norm.as_str());
+        let is_mounted = mounted_set.contains(&key);
         out.push(ProjectEntry {
             name: basename(&norm).to_owned(),
             path: norm.clone(),
             is_git,
-            is_current: current.is_some_and(|c| c == norm),
+            is_current: current.is_some_and(|c| paths_equal(c, &norm)),
             is_added: true,
             is_mounted,
             markers: matched,
         });
-        seen.insert(norm);
+        seen.insert(key);
     }
 
     if let Some(cur) = current
-        && !seen.contains(cur)
-        && !hidden.contains(cur)
+        && !seen.contains(&path_key(cur))
+        && !hidden.contains(&path_key(cur))
     {
         let (matched, is_git) = probe_markers(cur, project_markers, fs);
         out.push(ProjectEntry {

@@ -20,18 +20,19 @@ activation = [
 ]
 
 [capabilities]
-required = ["project.read", "project.write", "ide.commands", "storage", "events", "process:sh"]
-optional = ["fs.read:~/", "process:git"]
+required = ["project.read", "project.write", "ide.commands", "storage", "events"]
+optional = ["fs.read:~/", "process:sh", "process:powershell", "process:git"]
 
 [capabilities.reasons]
 "project.read" = "Read the active project's root path and .openidea/workspace.json to detect mounted workspace members."
-"project.write" = "Sync [terminal] startDirectory in a Container Workspace's .openidea/settings.toml so OpenIDEA's built-in Terminal opens inside the isolated workspace directory."
+"project.write" = "Sync [terminal] startDirectory in .openidea/settings.toml so OpenIDEA's built-in Terminal opens inside the isolated workspace directory."
 "ide.commands" = "Attach or detach projects in the native Project panel, open native workspace dialogs, and open terminals at the workspace root."
 "storage" = "Save added/hidden workspace projects, custom workspace root overrides, and one-time hints."
-"events" = "Watch .openidea/workspace.json changes so isolated workspace symlinks stay in sync when projects are added or removed."
+"events" = "Watch .openidea/workspace.json changes so isolated workspace links stay in sync when projects are added or removed."
 "fs.read:~/" = "Search upward for a .openidea-workspace marker file and auto-discover sibling projects in the workspace."
 "process:git" = "Run git status and git pull --ff-only across repositories in the workspace."
-"process:sh" = "Create and sync an isolated directory named after your workspace containing symlinks strictly to this workspace's projects."
+"process:sh" = "Create and sync an isolated workspace directory of symlinks on macOS/Linux (or fallback via Git Bash on Windows)."
+"process:powershell" = "Create and sync an isolated workspace directory of NTFS directory junctions on Windows (no administrator rights required)."
 
 [[contributes.views]]
 id = "workspace"

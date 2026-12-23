@@ -1,21 +1,25 @@
 //! Pure logic for projecting a workspace's exact member projects into a clean directory of
-//! symlinks so terminal sessions (`ls`, scripts, coding agents) see ONLY the workspace's
-//! projects and display the workspace name in the shell prompt.
+//! symlinks (POSIX) or NTFS directory junctions (Windows) so terminal sessions (`ls`, scripts,
+//! coding agents) see ONLY the workspace's projects and display the workspace name in the prompt.
 //!
 //! Safety guarantees:
-//! - Inside `sh`, standalone detection inspects `ws_root` directly (zero `fs.read:~/` dependency)
-//!   and ONLY writes symlinks into `ws_root` when it contains no real non-hidden files or dirs.
-//! - If `ws_root` is a shared folder (like `~/projects`), `ws_root` is never modified; symlinks
+//! - Standalone detection inspects `ws_root` directly (zero `fs.read:~/` dependency)
+//!   and ONLY writes links into `ws_root` when it contains no real non-hidden files or dirs.
+//! - If `ws_root` is a shared folder (like `~/projects`), `ws_root` is never modified; links
 //!   are synced exclusively into `~/.openidea/workspaces/<name>`.
 //! - If `ws_root` is standalone but has a generic folder name (like `~/workspace` for `taurusdb`),
-//!   symlinks are synced into BOTH `ws_root` (so an already-open built-in terminal immediately sees
-//!   the projects on `ls`) AND `~/.openidea/workspaces/<name>` (so `⌥⇧⌘T` and future built-in
-//!   terminals start with the `<name>` prompt).
-//! - All paths are passed to POSIX `sh` strictly as positional arguments (never interpolated into
-//!   code); only stale symlinks (`[ -L ]`) are removed and real files/directories are never touched.
+//!   links are synced into BOTH `ws_root` (so an already-open built-in terminal immediately sees
+//!   the projects on `ls`) AND `~/.openidea/workspaces/<name>` (so `⌥⇧⌘T` / `Ctrl+Alt+Shift+T`
+//!   and future built-in terminals start with the `<name>` prompt).
+//! - On POSIX, all paths are passed to `sh` strictly as positional arguments; only stale symlinks
+//!   (`[ -L ]`) are removed and real files/directories are never touched.
+//! - On Windows, all paths are passed to PowerShell strictly via UTF-8 JSON on stdin (no shell
+//!   interpolation); junctions are created with `New-Item -ItemType Junction` (no admin rights
+//!   needed) and removed with `[System.IO.Directory]::Delete($path, $false)` after verifying
+//!   `FileAttributes::ReparsePoint` so real files/directories are never touched.
 
 use crate::native_ws::NativeMode;
-use crate::root::{basename, join_path, normalize_path, parent_dir};
+use crate::root::{basename, is_windows_path, join_path, normalize_path, parent_dir, paths_equal};
 use std::collections::BTreeMap;
 
 /// Default base directory for projected/created workspaces (no spaces on macOS/Linux).
@@ -55,15 +59,54 @@ pub struct ProjectionPlan {
     pub links: Vec<(String, String)>,
 }
 
-/// Static POSIX `sh` script that:
+/// Static POSIX `sh` script (also resilient under Git Bash / MSYS2 / Cygwin on Windows) that:
 /// 1. Expands a leading `~/` in `iso_dir` on the project host;
 /// 2. If `ws_root` is non-empty and contains no real non-hidden files/dirs (standalone folder),
-///    syncs project symlinks into `ws_root` in-place;
+///    syncs project symlinks (or NTFS junctions on MSYS/Git Bash) into `ws_root` in-place;
 /// 3. If `ws_root` is not standalone OR differs from `iso_dir`, also syncs `iso_dir`;
-/// 4. Prints the resolved absolute target directory path (`iso_dir`, or `ws_root` when equal).
+/// 4. Prints the resolved absolute target directory path (native Windows path on MSYS/Git Bash).
 ///
 /// Positional arguments: `<ws_root_or_empty> <iso_dir> <name1> <target1> <name2> <target2> ...`
 pub const SYNC_SCRIPT: &str = r#"set -eu
+is_win=0
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) is_win=1 ;;
+esac
+to_win() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w -- "$1" | tr -d '\r'
+  else
+    printf '%s\n' "$1"
+  fi
+}
+norm_cmp() {
+  if [ "$is_win" -eq 1 ]; then
+    to_win "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[\\/]*$//'
+  else
+    printf '%s\n' "${1%/}"
+  fi
+}
+remove_link() {
+  if [ "$is_win" -eq 1 ]; then
+    wp="$(to_win "$1")"
+    MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$wp" >/dev/null 2>&1 || rm -f -- "$1"
+  else
+    rm -- "$1"
+  fi
+}
+make_link() {
+  if [ "$is_win" -eq 1 ]; then
+    [ -d "$1" ] || return 0
+    if [ -L "$2" ]; then
+      remove_link "$2"
+    fi
+    wt="$(to_win "$1")"
+    wd="$(to_win "$2")"
+    MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$wd" "$wt" >/dev/null
+  else
+    ln -sfn -- "$1" "$2"
+  fi
+}
 sync_dir() {
   d="$1"
   shift
@@ -81,7 +124,7 @@ sync_dir() {
       fi
       i=$((i + 2))
     done
-    [ "$keep" -eq 1 ] || rm -- "$existing"
+    [ "$keep" -eq 1 ] || remove_link "$existing"
   done
   while [ "$#" -ge 2 ]; do
     name="$1"
@@ -91,7 +134,7 @@ sync_dir() {
     if [ -e "$dest" ] && [ ! -L "$dest" ]; then
       continue
     fi
-    ln -sfn -- "$target" "$dest"
+    make_link "$target" "$dest"
   done
 }
 ws_root="$1"
@@ -99,7 +142,7 @@ iso_dir="$2"
 shift 2
 case "$iso_dir" in
   "~") iso_dir="$HOME" ;;
-  "~/"*) iso_dir="$HOME/${iso_dir#~/}" ;;
+  "~/"*) iso_dir="$HOME/${iso_dir#\~/}" ;;
 esac
 in_place=0
 if [ -n "$ws_root" ] && [ -d "$ws_root" ]; then
@@ -115,23 +158,65 @@ if [ -n "$ws_root" ] && [ -d "$ws_root" ]; then
     in_place=1
   fi
 fi
-if [ "$in_place" -eq 0 ] || [ "$ws_root" != "$iso_dir" ]; then
+same_dir=0
+if [ -n "$ws_root" ] && [ "$(norm_cmp "$ws_root")" = "$(norm_cmp "$iso_dir")" ]; then
+  same_dir=1
+fi
+if [ "$in_place" -eq 0 ] || [ "$same_dir" -eq 0 ]; then
   sync_dir "$iso_dir" "$@"
-  printf '%s\n' "$iso_dir"
+  out_dir="$iso_dir"
 else
-  printf '%s\n' "$ws_root"
+  out_dir="$ws_root"
+fi
+if [ "$is_win" -eq 1 ]; then
+  to_win "$out_dir"
+else
+  printf '%s\n' "$out_dir"
 fi"#;
 
-/// Static POSIX `sh` script that creates a standalone OpenIDEA Container Workspace directory
-/// (named after the workspace), writes `.openidea/workspace.json` from stdin, syncs symlinks
-/// for all member projects, and prints the resolved absolute directory path to stdout.
+/// Static POSIX `sh` script (also resilient under Git Bash / MSYS2 / Cygwin on Windows) that
+/// creates a standalone OpenIDEA Container Workspace directory (named after the workspace),
+/// writes `.openidea/workspace.json` from stdin, syncs links for all member projects, and prints
+/// the resolved absolute directory path to stdout.
 /// Positional arguments: `<dir> <name1> <target1> <name2> <target2> ...`
 pub const CREATE_WORKSPACE_SCRIPT: &str = r#"set -eu
+is_win=0
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) is_win=1 ;;
+esac
+to_win() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w -- "$1" | tr -d '\r'
+  else
+    printf '%s\n' "$1"
+  fi
+}
+remove_link() {
+  if [ "$is_win" -eq 1 ]; then
+    wp="$(to_win "$1")"
+    MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$wp" >/dev/null 2>&1 || rm -f -- "$1"
+  else
+    rm -- "$1"
+  fi
+}
+make_link() {
+  if [ "$is_win" -eq 1 ]; then
+    [ -d "$1" ] || return 0
+    if [ -L "$2" ]; then
+      remove_link "$2"
+    fi
+    wt="$(to_win "$1")"
+    wd="$(to_win "$2")"
+    MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$wd" "$wt" >/dev/null
+  else
+    ln -sfn -- "$1" "$2"
+  fi
+}
 dir="$1"
 shift
 case "$dir" in
   "~") dir="$HOME" ;;
-  "~/"*) dir="$HOME/${dir#~/}" ;;
+  "~/"*) dir="$HOME/${dir#\~/}" ;;
 esac
 mkdir -p -- "$dir/.openidea"
 cat > "$dir/.openidea/workspace.json"
@@ -148,7 +233,7 @@ for existing in "$dir"/*; do
     fi
     i=$((i + 2))
   done
-  [ "$keep" -eq 1 ] || rm -- "$existing"
+  [ "$keep" -eq 1 ] || remove_link "$existing"
 done
 while [ "$#" -ge 2 ]; do
   name="$1"
@@ -158,16 +243,218 @@ while [ "$#" -ge 2 ]; do
   if [ -e "$dest" ] && [ ! -L "$dest" ]; then
     continue
   fi
-  ln -sfn -- "$target" "$dest"
+  make_link "$target" "$dest"
 done
-printf '%s\n' "$dir""#;
+if [ "$is_win" -eq 1 ]; then
+  to_win "$dir"
+else
+  printf '%s\n' "$dir"
+fi"#;
 
-/// Produces a clean directory name from a workspace name (safe across macOS/Linux).
+/// Static Windows PowerShell script that reads UTF-8 JSON from stdin
+/// (`{ ws_root, iso_dir, links: [{ name, target }] }`), syncs NTFS directory junctions
+/// (without requiring administrator privileges or Developer Mode), and prints the resolved
+/// native Windows directory path as UTF-8 to stdout.
+pub const SYNC_PS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+$raw = $sr.ReadToEnd()
+$sr.Dispose()
+$payload = ConvertFrom-Json -InputObject $raw
+function Resolve-WinPath([string]$p) {
+  if ([string]::IsNullOrEmpty($p)) { return '' }
+  if ($p -match '^[\\/]{2}\?[\\/]([A-Za-z]:.*)$') { $p = $Matches[1] }
+  $homeDir = $env:USERPROFILE
+  if ([string]::IsNullOrEmpty($homeDir)) { $homeDir = $HOME }
+  if ($p -eq '~') {
+    $p = $homeDir
+  } elseif ($p.StartsWith('~/') -or $p.StartsWith('~\')) {
+    $p = Join-Path $homeDir ($p.Substring(2))
+  }
+  $p = $p.Replace('/', '\')
+  if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }
+  return $p
+}
+function Test-Reparse([System.IO.FileSystemInfo]$item) {
+  return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+function Remove-LinkOnly([System.IO.FileSystemInfo]$item) {
+  if (-not (Test-Reparse $item)) { return }
+  if (($item.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+    [System.IO.Directory]::Delete($item.FullName, $false)
+  } else {
+    [System.IO.File]::Delete($item.FullName)
+  }
+}
+function Get-NormTarget([System.IO.FileSystemInfo]$item) {
+  try {
+    $gi = Get-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+    $t = @($gi.Target)[0]
+    if ([string]::IsNullOrEmpty($t)) { return '' }
+    if ($t.StartsWith('\??\')) { $t = $t.Substring(4) }
+    return (Resolve-WinPath $t)
+  } catch {
+    return ''
+  }
+}
+function Sync-Dir([string]$d, $links) {
+  [void][System.IO.Directory]::CreateDirectory($d)
+  $wanted = @{}
+  foreach ($lnk in @($links)) {
+    if ($null -ne $lnk -and -not [string]::IsNullOrEmpty($lnk.name)) {
+      $wanted[$lnk.name.ToLowerInvariant()] = $true
+    }
+  }
+  $di = New-Object System.IO.DirectoryInfo($d)
+  $existingMap = @{}
+  foreach ($existing in $di.GetFileSystemInfos()) {
+    if ($existing.Name.StartsWith('.')) { continue }
+    $k = $existing.Name.ToLowerInvariant()
+    if ((Test-Reparse $existing) -and (-not $wanted.ContainsKey($k))) {
+      Remove-LinkOnly $existing
+    } else {
+      $existingMap[$k] = $existing
+    }
+  }
+  foreach ($lnk in @($links)) {
+    if ($null -eq $lnk -or [string]::IsNullOrEmpty($lnk.name) -or [string]::IsNullOrEmpty($lnk.target)) { continue }
+    $target = Resolve-WinPath $lnk.target
+    if (-not [System.IO.Directory]::Exists($target)) { continue }
+    $k = $lnk.name.ToLowerInvariant()
+    if ($existingMap.ContainsKey($k)) {
+      $info = $existingMap[$k]
+      if (-not (Test-Reparse $info)) { continue }
+      $curTarget = Get-NormTarget $info
+      if (($info.Name -ceq $lnk.name) -and (-not [string]::IsNullOrEmpty($curTarget)) -and ($curTarget -ieq $target)) { continue }
+      Remove-LinkOnly $info
+    }
+    [void](New-Item -ItemType Junction -Path $d -Name $lnk.name -Target $target)
+  }
+}
+$wsRoot = Resolve-WinPath ([string]$payload.ws_root)
+$isoDir = Resolve-WinPath ([string]$payload.iso_dir)
+$inPlace = $false
+if (-not [string]::IsNullOrEmpty($wsRoot) -and [System.IO.Directory]::Exists($wsRoot)) {
+  $standalone = $true
+  $wdi = New-Object System.IO.DirectoryInfo($wsRoot)
+  foreach ($entry in $wdi.GetFileSystemInfos()) {
+    if ($entry.Name.StartsWith('.')) { continue }
+    if (Test-Reparse $entry) { continue }
+    $standalone = $false
+    break
+  }
+  if ($standalone) {
+    Sync-Dir $wsRoot $payload.links
+    $inPlace = $true
+  }
+}
+if ((-not $inPlace) -or ($wsRoot -ine $isoDir)) {
+  Sync-Dir $isoDir $payload.links
+  $outDir = $isoDir
+} else {
+  $outDir = $wsRoot
+}
+$sw = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
+$sw.WriteLine($outDir)
+$sw.Flush()"#;
+
+/// Static Windows PowerShell script that reads UTF-8 JSON from stdin
+/// (`{ dir, workspace_json, links: [{ name, target }] }`), creates `<dir>\.openidea\workspace.json`
+/// (UTF-8 without BOM), syncs NTFS directory junctions for all member projects, and prints the
+/// resolved native Windows directory path as UTF-8 to stdout.
+pub const CREATE_WORKSPACE_PS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+$raw = $sr.ReadToEnd()
+$sr.Dispose()
+$payload = ConvertFrom-Json -InputObject $raw
+function Resolve-WinPath([string]$p) {
+  if ([string]::IsNullOrEmpty($p)) { return '' }
+  if ($p -match '^[\\/]{2}\?[\\/]([A-Za-z]:.*)$') { $p = $Matches[1] }
+  $homeDir = $env:USERPROFILE
+  if ([string]::IsNullOrEmpty($homeDir)) { $homeDir = $HOME }
+  if ($p -eq '~') {
+    $p = $homeDir
+  } elseif ($p.StartsWith('~/') -or $p.StartsWith('~\')) {
+    $p = Join-Path $homeDir ($p.Substring(2))
+  }
+  $p = $p.Replace('/', '\')
+  if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }
+  return $p
+}
+function Test-Reparse([System.IO.FileSystemInfo]$item) {
+  return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+function Remove-LinkOnly([System.IO.FileSystemInfo]$item) {
+  if (-not (Test-Reparse $item)) { return }
+  if (($item.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+    [System.IO.Directory]::Delete($item.FullName, $false)
+  } else {
+    [System.IO.File]::Delete($item.FullName)
+  }
+}
+function Get-NormTarget([System.IO.FileSystemInfo]$item) {
+  try {
+    $gi = Get-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+    $t = @($gi.Target)[0]
+    if ([string]::IsNullOrEmpty($t)) { return '' }
+    if ($t.StartsWith('\??\')) { $t = $t.Substring(4) }
+    return (Resolve-WinPath $t)
+  } catch {
+    return ''
+  }
+}
+function Sync-Dir([string]$d, $links) {
+  [void][System.IO.Directory]::CreateDirectory($d)
+  $wanted = @{}
+  foreach ($lnk in @($links)) {
+    if ($null -ne $lnk -and -not [string]::IsNullOrEmpty($lnk.name)) {
+      $wanted[$lnk.name.ToLowerInvariant()] = $true
+    }
+  }
+  $di = New-Object System.IO.DirectoryInfo($d)
+  $existingMap = @{}
+  foreach ($existing in $di.GetFileSystemInfos()) {
+    if ($existing.Name.StartsWith('.')) { continue }
+    $k = $existing.Name.ToLowerInvariant()
+    if ((Test-Reparse $existing) -and (-not $wanted.ContainsKey($k))) {
+      Remove-LinkOnly $existing
+    } else {
+      $existingMap[$k] = $existing
+    }
+  }
+  foreach ($lnk in @($links)) {
+    if ($null -eq $lnk -or [string]::IsNullOrEmpty($lnk.name) -or [string]::IsNullOrEmpty($lnk.target)) { continue }
+    $target = Resolve-WinPath $lnk.target
+    if (-not [System.IO.Directory]::Exists($target)) { continue }
+    $k = $lnk.name.ToLowerInvariant()
+    if ($existingMap.ContainsKey($k)) {
+      $info = $existingMap[$k]
+      if (-not (Test-Reparse $info)) { continue }
+      $curTarget = Get-NormTarget $info
+      if (($info.Name -ceq $lnk.name) -and (-not [string]::IsNullOrEmpty($curTarget)) -and ($curTarget -ieq $target)) { continue }
+      Remove-LinkOnly $info
+    }
+    [void](New-Item -ItemType Junction -Path $d -Name $lnk.name -Target $target)
+  }
+}
+$dir = Resolve-WinPath ([string]$payload.dir)
+$metaDir = Join-Path $dir '.openidea'
+[void][System.IO.Directory]::CreateDirectory($metaDir)
+$wsJsonPath = Join-Path $metaDir 'workspace.json'
+[System.IO.File]::WriteAllText($wsJsonPath, [string]$payload.workspace_json, $utf8)
+Sync-Dir $dir $payload.links
+$sw = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
+$sw.WriteLine($dir)
+$sw.Flush()"#;
+
+/// Produces a clean, cross-platform directory name from a workspace name (preserving Unicode
+/// letters/digits such as Chinese names while replacing separators and unsafe chars with `-`).
 pub fn sanitize_slug(name: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
     for ch in name.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+        if ch.is_alphanumeric() || ch == '_' || ch == '.' {
             out.push(ch);
             last_dash = false;
         } else if !last_dash && !out.is_empty() {
@@ -177,20 +464,51 @@ pub fn sanitize_slug(name: &str) -> String {
     }
     let trimmed = out.trim_matches(['-', '.']);
     if trimmed.is_empty() {
-        "workspace".to_owned()
-    } else {
-        trimmed.to_owned()
+        return "workspace".to_owned();
     }
+    if is_windows_reserved_name(trimmed) {
+        return format!("{trimmed}-ws");
+    }
+    trimmed.to_owned()
 }
 
-/// Assigns clean, collision-free symlink names for `paths`.
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Assigns clean, collision-free symlink/junction names for `paths`.
 /// When two projects share the same folder name (e.g. `/a/api` and `/b/api`), prefixes them
 /// with their parent directory name (`a-api`, `b-api`), falling back to a numeric suffix.
 pub fn assign_link_names(paths: &[String]) -> Vec<(String, String)> {
     let mut norm_paths: Vec<String> = Vec::with_capacity(paths.len());
     for p in paths {
         let n = normalize_path(p).to_owned();
-        if !n.is_empty() && !norm_paths.contains(&n) {
+        if !n.is_empty() && !norm_paths.iter().any(|existing| paths_equal(existing, &n)) {
             norm_paths.push(n);
         }
     }
@@ -198,7 +516,7 @@ pub fn assign_link_names(paths: &[String]) -> Vec<(String, String)> {
     let mut base_counts: BTreeMap<String, usize> = BTreeMap::new();
     for p in &norm_paths {
         let base = sanitize_link_name(basename(p));
-        *base_counts.entry(base).or_default() += 1;
+        *base_counts.entry(base.to_lowercase()).or_default() += 1;
     }
 
     let mut used: BTreeMap<String, usize> = BTreeMap::new();
@@ -206,10 +524,10 @@ pub fn assign_link_names(paths: &[String]) -> Vec<(String, String)> {
 
     for path in norm_paths {
         let base = sanitize_link_name(basename(&path));
-        let candidate = if base_counts.get(&base).copied().unwrap_or(0) > 1 {
+        let candidate = if base_counts.get(&base.to_lowercase()).copied().unwrap_or(0) > 1 {
             if let Some(parent) = parent_dir(&path) {
                 let p_name = sanitize_link_name(basename(parent));
-                if !p_name.is_empty() && p_name != "/" {
+                if !p_name.is_empty() && p_name != "/" && p_name != "\\" {
                     format!("{p_name}-{base}")
                 } else {
                     base
@@ -221,7 +539,7 @@ pub fn assign_link_names(paths: &[String]) -> Vec<(String, String)> {
             base
         };
 
-        let count = used.entry(candidate.clone()).or_default();
+        let count = used.entry(candidate.to_lowercase()).or_default();
         *count += 1;
         let final_name = if *count == 1 {
             candidate
@@ -238,11 +556,16 @@ fn sanitize_link_name(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
-        .filter(|&c| c != '/' && c != '\\' && c != '\0')
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
         .collect();
-    let cleaned = cleaned.trim_start_matches('.');
+    let cleaned = cleaned.trim_start_matches('.').trim_end_matches(['.', ' ']);
     if cleaned.is_empty() {
         "project".to_owned()
+    } else if is_windows_reserved_name(cleaned) {
+        format!("{cleaned}-project")
     } else {
         cleaned.to_owned()
     }
@@ -265,7 +588,11 @@ pub fn plan_projection(
     let should_isolate = match mode {
         IsolatedMode::Always => true,
         IsolatedMode::Off => false,
-        IsolatedMode::Auto => !matches!(native, NativeMode::Single) || has_manual_added,
+        IsolatedMode::Auto => match native {
+            NativeMode::Container { .. } => true,
+            NativeMode::Attached { members, .. } => members.len() > 1 || has_manual_added,
+            NativeMode::Single => has_manual_added,
+        },
     };
     if !should_isolate {
         return None;
@@ -279,6 +606,11 @@ pub fn plan_projection(
     let raw_name = match native {
         NativeMode::Container { name, .. } if !name.is_empty() => name.as_str(),
         NativeMode::Attached { name, .. } if !name.is_empty() => name.as_str(),
+        NativeMode::Attached { members, .. } => members
+            .first()
+            .map(|m| basename(m))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| basename(workspace_root)),
         _ => basename(workspace_root),
     };
     let slug = sanitize_slug(raw_name);
@@ -290,7 +622,9 @@ pub fn plan_projection(
     // (e.g. ~/workspaces/taurus for "taurus"), target that folder directly when standalone;
     // otherwise project under `<isolated_base_dir>/<slug>` (e.g. ~/.openidea/workspaces/taurusdb)
     // while still syncing `container_root` in-place if `container_root` is standalone!
-    let dir = if native.is_container() && sanitize_slug(basename(&norm_root)).eq_ignore_ascii_case(&slug) {
+    let dir = if native.is_container()
+        && sanitize_slug(basename(&norm_root)).to_lowercase() == slug.to_lowercase()
+    {
         norm_root
     } else {
         join_path(normalize_path(isolated_base_dir), &slug)
@@ -303,8 +637,43 @@ pub fn plan_projection(
     })
 }
 
+/// Returns `true` if any path in the active workspace/plan is a Windows path.
+pub fn is_windows_host(project_root: &str, plan: &ProjectionPlan) -> bool {
+    is_windows_path(project_root)
+        || plan.container_root.as_deref().is_some_and(is_windows_path)
+        || is_windows_path(&plan.dir)
+        || plan.links.iter().any(|(_, target)| is_windows_path(target))
+}
+
+/// Returns `true` if creating a workspace targets a Windows host.
+pub fn is_windows_create(project_root: &str, target_dir: &str, links: &[(String, String)]) -> bool {
+    is_windows_path(project_root)
+        || is_windows_path(target_dir)
+        || links.iter().any(|(_, target)| is_windows_path(target))
+}
+
+/// Returns `true` if `dir` is a direct child directory managed under `isolated_base_dir`
+/// (supports both `~/...` relative-to-home bases and absolute bases on Windows and POSIX).
+pub fn is_managed_isolated_dir(dir: &str, isolated_base_dir: &str) -> bool {
+    let Some(parent) = parent_dir(dir) else {
+        return false;
+    };
+    let base = normalize_path(isolated_base_dir);
+    if let Some(rel) = base.strip_prefix("~/").or_else(|| base.strip_prefix("~\\")) {
+        let rel_norm = rel.replace('\\', "/").trim_matches('/').to_lowercase();
+        if rel_norm.is_empty() {
+            return false;
+        }
+        let parent_norm = parent.replace('\\', "/").trim_end_matches('/').to_lowercase();
+        let needle = format!("/{rel_norm}");
+        parent_norm.ends_with(&needle)
+    } else {
+        paths_equal(parent, base)
+    }
+}
+
 /// Builds a deterministic fingerprint string so repeated lifecycle events can skip
-/// redundant `sh` invocations when the workspace members and target have not changed.
+/// redundant shell invocations when the workspace members and target have not changed.
 pub fn fingerprint(plan: &ProjectionPlan) -> String {
     let mut out = String::new();
     if let Some(c) = &plan.container_root {
@@ -321,7 +690,7 @@ pub fn fingerprint(plan: &ProjectionPlan) -> String {
     out
 }
 
-/// Builds the argument vector for `project.run_process("sh", &args, None)` to sync symlinks.
+/// Builds the argument vector for `project.run_process("sh", &args, None)` to sync links.
 pub fn sync_command_args(plan: &ProjectionPlan) -> Vec<String> {
     let mut args = Vec::with_capacity(5 + plan.links.len() * 2);
     args.push("-c".into());
@@ -336,8 +705,33 @@ pub fn sync_command_args(plan: &ProjectionPlan) -> Vec<String> {
     args
 }
 
+/// Builds `(args, stdin_json)` for `project.run_process("powershell", &args, Some(&stdin_json))`
+/// to sync NTFS directory junctions on Windows.
+pub fn sync_powershell_command(plan: &ProjectionPlan) -> (Vec<String>, String) {
+    let args = vec![
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-Command".into(),
+        SYNC_PS_SCRIPT.into(),
+    ];
+    let links: Vec<serde_json::Value> = plan
+        .links
+        .iter()
+        .map(|(name, target)| serde_json::json!({ "name": name, "target": target }))
+        .collect();
+    let payload = serde_json::json!({
+        "ws_root": plan.container_root.clone().unwrap_or_default(),
+        "iso_dir": plan.dir,
+        "links": links,
+    })
+    .to_string();
+    (args, payload)
+}
+
 /// Builds the argument vector for `project.run_process("sh", &args, Some(&workspace_json))`
-/// to create a new standalone workspace directory with `.openidea/workspace.json` and symlinks.
+/// to create a new standalone workspace directory with `.openidea/workspace.json` and links.
 pub fn create_workspace_command_args(dir: &str, links: &[(String, String)]) -> Vec<String> {
     let mut args = Vec::with_capacity(4 + links.len() * 2);
     args.push("-c".into());
@@ -349,6 +743,34 @@ pub fn create_workspace_command_args(dir: &str, links: &[(String, String)]) -> V
         args.push(target.clone());
     }
     args
+}
+
+/// Builds `(args, stdin_json)` for `project.run_process("powershell", &args, Some(&stdin_json))`
+/// to create a new standalone workspace directory with `.openidea\workspace.json` and junctions.
+pub fn create_workspace_powershell_command(
+    dir: &str,
+    workspace_json: &str,
+    links: &[(String, String)],
+) -> (Vec<String>, String) {
+    let args = vec![
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-Command".into(),
+        CREATE_WORKSPACE_PS_SCRIPT.into(),
+    ];
+    let link_objs: Vec<serde_json::Value> = links
+        .iter()
+        .map(|(name, target)| serde_json::json!({ "name": name, "target": target }))
+        .collect();
+    let payload = serde_json::json!({
+        "dir": dir,
+        "workspace_json": workspace_json,
+        "links": link_objs,
+    })
+    .to_string();
+    (args, payload)
 }
 
 #[cfg(test)]
@@ -454,5 +876,50 @@ mod tests {
                 ("web".into(), "/work/team-a/web".into()),
             ]
         );
+    }
+
+    #[test]
+    fn preserves_unicode_workspace_names_and_guards_windows_reserved_names() {
+        assert_eq!(sanitize_slug("测试工作区"), "测试工作区");
+        assert_eq!(sanitize_slug("项目 A / B"), "项目-A-B");
+        assert_eq!(sanitize_slug("CON"), "CON-ws");
+        assert_eq!(sanitize_slug("nul.txt"), "nul.txt-ws");
+        assert_eq!(sanitize_slug("   "), "workspace");
+    }
+
+    #[test]
+    fn builds_windows_powershell_sync_and_create_payloads() {
+        let native = NativeMode::Container {
+            name: "金牛座".into(),
+            members: vec![r"D:\code\api".into(), r"D:\code\web".into()],
+        };
+        let plan = plan_projection(
+            IsolatedMode::Auto,
+            &native,
+            r"C:\Users\alice\workspace",
+            native.members(),
+            false,
+            DEFAULT_WORKSPACES_BASE,
+        )
+        .unwrap();
+
+        assert!(is_windows_host(r"C:\Users\alice\workspace", &plan));
+        assert_eq!(plan.container_root.as_deref(), Some(r"C:\Users\alice\workspace"));
+        assert_eq!(plan.dir, "~/.openidea/workspaces/金牛座");
+
+        let (args, stdin_json) = sync_powershell_command(&plan);
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[4], "-Command");
+        let parsed: serde_json::Value = serde_json::from_str(&stdin_json).unwrap();
+        assert_eq!(parsed["ws_root"], r"C:\Users\alice\workspace");
+        assert_eq!(parsed["iso_dir"], "~/.openidea/workspaces/金牛座");
+        assert_eq!(parsed["links"][0]["name"], "api");
+        assert_eq!(parsed["links"][0]["target"], r"D:\code\api");
+
+        assert!(is_managed_isolated_dir(
+            r"C:\Users\alice\.openidea\workspaces\金牛座",
+            DEFAULT_WORKSPACES_BASE
+        ));
+        assert!(!is_managed_isolated_dir(r"D:\custom\dir", DEFAULT_WORKSPACES_BASE));
     }
 }

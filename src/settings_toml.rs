@@ -89,6 +89,120 @@ pub fn upsert_terminal_start_directory(existing: &str, dir: &str) -> Option<Stri
     Some(out)
 }
 
+/// Parses `[terminal] startDirectory` from `.openidea/settings.toml`, if present.
+pub fn read_terminal_start_directory(existing: &str) -> Option<String> {
+    let mut in_terminal = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            let section = trimmed.split('#').next().unwrap_or("").trim();
+            in_terminal = section == "[terminal]";
+            continue;
+        }
+        if !in_terminal || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "startDirectory"
+        {
+            return parse_toml_string(v.trim());
+        }
+    }
+    None
+}
+
+/// Removes `startDirectory` from `[terminal]` in `.openidea/settings.toml`.
+/// Returns `Some(updated)` if a `startDirectory` line was removed, or `None` if unchanged.
+pub fn remove_terminal_start_directory(existing: &str) -> Option<String> {
+    if existing.trim().is_empty() {
+        return None;
+    }
+
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let mut in_terminal = false;
+    let mut header_idx: Option<usize> = None;
+    let mut section_end: Option<usize> = None;
+    let mut start_dir_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            let section = trimmed.split('#').next().unwrap_or("").trim();
+            if section == "[terminal]" {
+                in_terminal = true;
+                header_idx = Some(idx);
+                continue;
+            } else if in_terminal {
+                section_end = Some(idx);
+                in_terminal = false;
+            }
+        } else if in_terminal && !trimmed.starts_with('#') {
+            if let Some((k, _)) = trimmed.split_once('=')
+                && k.trim() == "startDirectory"
+            {
+                start_dir_idx = Some(idx);
+            }
+        }
+    }
+
+    let idx = start_dir_idx?;
+    lines.remove(idx);
+
+    if let Some(h_idx) = header_idx {
+        let end = section_end.map(|e| e.saturating_sub(1)).unwrap_or(lines.len());
+        if h_idx < idx && h_idx + 1 <= end && end <= lines.len() {
+            let has_remaining_body = lines[h_idx + 1..end].iter().any(|l| !l.trim().is_empty());
+            if !has_remaining_body {
+                lines.remove(h_idx);
+                while h_idx > 0
+                    && h_idx - 1 < lines.len()
+                    && lines[h_idx - 1].trim().is_empty()
+                    && (h_idx >= lines.len() || lines[h_idx].trim().is_empty())
+                {
+                    lines.remove(h_idx - 1);
+                }
+            }
+        }
+    }
+
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return Some(String::new());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Some(out)
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                },
+                c => out.push(c),
+            }
+        }
+        None
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_owned())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +245,23 @@ mod tests {
             "[terminal]\nstartDirectory = \"/ws/taurus\"\ntabName = \"Local\"\n"
         );
         assert_eq!(upsert_terminal_start_directory(&updated, "/ws/taurus"), None);
+    }
+
+    #[test]
+    fn reads_and_removes_windows_escaped_start_directory() {
+        let win_dir = r"C:\Users\alice\.openidea\workspaces\测试";
+        let toml = upsert_terminal_start_directory("", win_dir).unwrap();
+        assert_eq!(read_terminal_start_directory(&toml).as_deref(), Some(win_dir));
+        assert_eq!(remove_terminal_start_directory(&toml).as_deref(), Some(""));
+
+        let mixed = "[editor]\nfontSize = 14\n\n[terminal]\nfontSize = 13\nstartDirectory = \"C:\\\\Users\\\\alice\\\\.openidea\\\\workspaces\\\\ws\"\n";
+        assert_eq!(
+            read_terminal_start_directory(mixed).as_deref(),
+            Some(r"C:\Users\alice\.openidea\workspaces\ws")
+        );
+        assert_eq!(
+            remove_terminal_start_directory(mixed).as_deref(),
+            Some("[editor]\nfontSize = 14\n\n[terminal]\nfontSize = 13\n")
+        );
     }
 }

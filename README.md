@@ -12,10 +12,12 @@ Integrate multi-project workspaces directly into OpenIDEA's native **Project** p
 - **New Isolated Workspace (`Workspace: New Isolated Workspace…`)**:
   - Enter a workspace name (e.g. `taurus`) and select its projects. The plugin creates `~/.openidea/workspaces/taurus` containing `.openidea/workspace.json` and symlinks to **only** those projects, then opens it.
   - OpenIDEA's built-in `+` Terminal immediately opens with `youweichen@Mac taurus %` and `ls` lists **only** that workspace's projects.
-- **Automatic Symlink & Built-in Terminal Sync**:
+- **Automatic Link & Built-in Terminal Sync (macOS, Linux & Windows)**:
   - Activates on startup and watches `.openidea/workspace.json` (`on-event:files-changed`).
-  - Whenever projects are added/removed in **Manage Workspace…**, automatically updates the clean `~/.openidea/workspaces/<name>` symlink directory and syncs `[terminal] startDirectory` in `.openidea/settings.toml` so even workspaces stored in shared folders (`~/projects`) or generic folders (`~/workspace`) get a clean `<name>` prompt and isolated `ls`.
+  - Whenever projects are added/removed via **Manage Workspace…**, **Add Project Folder…**, or **Attach Projects**, automatically updates the clean `~/.openidea/workspaces/<name>` link directory (POSIX symlinks via `sh` on macOS/Linux; NTFS directory junctions via `powershell` on Windows — no Administrator privileges or Developer Mode needed) and syncs `[terminal] startDirectory` in `.openidea/settings.toml`.
+  - Workspaces stored in shared folders (`~/projects`) or generic folders (`~/workspace`, `C:\Users\<user>\workspace`), including Unicode/Chinese workspace names, get a clean `<name>` prompt and isolated `ls` showing only that workspace's projects.
   - Press `⌥⇧⌘T` (`Ctrl+Alt+Shift+T`) anytime to open a fresh isolated workspace terminal tab immediately.
+  - *(Enable optional `process:powershell` on Windows or `process:sh` on macOS/Linux in **Settings › Plugins › Workspace** for isolated workspace links.)*
 - **Batch Git Operations**: run `git status` (with inline status in the Workspace tree + Output tab) and `git pull --ff-only` across all repositories in the workspace.
 
 ## Workspace Root Resolution

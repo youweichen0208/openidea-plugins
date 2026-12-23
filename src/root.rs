@@ -84,9 +84,10 @@ pub fn resolve_root(
     }
 }
 
-/// Strips redundant trailing path separators while preserving filesystem roots (`/` or `C:\`).
+/// Strips Windows extended-length verbatim drive prefixes (`\\?\C:\...` -> `C:\...`)
+/// and redundant trailing path separators while preserving filesystem roots (`/` or `C:\`).
 pub fn normalize_path(path: &str) -> &str {
-    let mut s = path;
+    let mut s = strip_windows_verbatim_prefix(path);
     while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
         if is_windows_drive_root(s) {
             break;
@@ -94,6 +95,74 @@ pub fn normalize_path(path: &str) -> &str {
         s = &s[..s.len() - 1];
     }
     s
+}
+
+/// Returns `true` when `path` uses Windows path syntax (drive letter, UNC share, or backslashes).
+pub fn is_windows_path(path: &str) -> bool {
+    let s = strip_windows_verbatim_prefix(path);
+    let b = s.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || path.starts_with(r"\\")
+        || (path.contains('\\') && !path.starts_with('/'))
+}
+
+/// Produces a canonical comparison key for `path`.
+/// On Windows paths, unifies `/` to `\` and lowercases so `C:/Foo/` matches `c:\foo`.
+/// On POSIX paths, returns `normalize_path(path)` unchanged.
+pub fn path_key(path: &str) -> String {
+    let norm = normalize_path(path);
+    if is_windows_path(norm) {
+        norm.replace('/', "\\").to_lowercase()
+    } else {
+        norm.to_owned()
+    }
+}
+
+/// Compares two paths for equality (slash- and case-insensitive on Windows paths).
+pub fn paths_equal(a: &str, b: &str) -> bool {
+    let a = normalize_path(a);
+    let b = normalize_path(b);
+    if is_windows_path(a) || is_windows_path(b) {
+        if a.is_ascii() && b.is_ascii() {
+            a.len() == b.len()
+                && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                    let x = if x == b'/' { b'\\' } else { x.to_ascii_lowercase() };
+                    let y = if y == b'/' { b'\\' } else { y.to_ascii_lowercase() };
+                    x == y
+                })
+        } else {
+            path_key(a) == path_key(b)
+        }
+    } else {
+        a == b
+    }
+}
+
+/// Resolves a relative path (which may contain `.` or `..` segments) against `base`.
+pub fn resolve_relative_path(base: &str, rel: &str) -> String {
+    let mut cur = normalize_path(base).to_owned();
+    let sep = if is_windows_path(&cur) && !cur.contains('/') { '\\' } else { '/' };
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(p) = parent_dir(&cur) {
+                    cur = p.to_owned();
+                }
+            }
+            part => {
+                if cur.is_empty() {
+                    cur = part.to_owned();
+                } else if cur.ends_with('/') || cur.ends_with('\\') {
+                    cur.push_str(part);
+                } else {
+                    cur.push(sep);
+                    cur.push_str(part);
+                }
+            }
+        }
+    }
+    normalize_path(&cur).to_owned()
 }
 
 /// Returns the direct parent directory of `path`, or `None` if `path` is a filesystem root.
@@ -118,17 +187,28 @@ pub fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(start), |cur| parent_dir(cur))
 }
 
-/// Joins a directory path and a single child segment using the directory's separator style.
+/// Joins a directory path and a child segment (or relative sub-path) using the directory's
+/// separator style.
 pub fn join_path(dir: &str, child: &str) -> String {
+    let dir = strip_windows_verbatim_prefix(dir);
     let child = child.trim_start_matches(['/', '\\']);
     if dir.is_empty() {
         return child.to_owned();
     }
-    if dir.ends_with('/') || dir.ends_with('\\') {
-        format!("{dir}{child}")
+    let use_backslash = (dir.contains('\\') && !dir.contains('/'))
+        || (is_windows_path(dir) && !dir.contains('/'));
+    let normalized_child;
+    let child_part = if use_backslash && child.contains('/') {
+        normalized_child = child.replace('/', "\\");
+        normalized_child.as_str()
     } else {
-        let sep = if dir.contains('\\') && !dir.contains('/') { '\\' } else { '/' };
-        format!("{dir}{sep}{child}")
+        child
+    };
+    if dir.ends_with('/') || dir.ends_with('\\') {
+        format!("{dir}{child_part}")
+    } else {
+        let sep = if use_backslash { '\\' } else { '/' };
+        format!("{dir}{sep}{child_part}")
     }
 }
 
@@ -136,8 +216,18 @@ pub fn join_path(dir: &str, child: &str) -> String {
 pub fn is_within(path: &str, base: &str) -> bool {
     let path = normalize_path(path);
     let base = normalize_path(base);
-    if path == base {
+    if paths_equal(path, base) {
         return true;
+    }
+    if is_windows_path(path) || is_windows_path(base) {
+        let p_key = path_key(path);
+        let b_key = path_key(base);
+        if b_key == "\\" || is_windows_drive_root(&b_key) {
+            return p_key.starts_with(&b_key);
+        }
+        return p_key
+            .strip_prefix(&b_key)
+            .is_some_and(|rest| rest.starts_with('\\'));
     }
     if base == "/" || base == "\\" || is_windows_drive_root(base) {
         return path.starts_with(base);
@@ -152,6 +242,16 @@ pub fn is_within(path: &str, base: &str) -> bool {
 pub fn basename(path: &str) -> &str {
     let s = normalize_path(path);
     s.rsplit(['/', '\\']).find(|seg| !seg.is_empty()).unwrap_or(s)
+}
+
+fn strip_windows_verbatim_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest;
+        }
+    }
+    s
 }
 
 fn is_windows_drive_root(s: &str) -> bool {
@@ -289,5 +389,30 @@ mod tests {
         );
         assert_eq!(res.root, r"C:\Users\alice\ws");
         assert_eq!(res.source, Source::Marker);
+    }
+
+    #[test]
+    fn normalizes_windows_verbatim_case_and_separators() {
+        assert_eq!(normalize_path(r"\\?\C:\Users\Alice\workspace\"), r"C:\Users\Alice\workspace");
+        assert_eq!(normalize_path(r"\\?\C:\"), r"C:\");
+        assert!(is_windows_path(r"C:\Users\Alice\ws"));
+        assert!(is_windows_path("C:/Users/Alice/ws"));
+        assert!(is_windows_path(r"\\server\share\ws"));
+        assert!(!is_windows_path("/Users/alice/ws"));
+        assert!(!is_windows_path("~/.openidea/workspaces"));
+
+        assert!(paths_equal(r"C:\Users\Alice\App\", "c:/users/alice/app"));
+        assert!(paths_equal(r"\\?\C:\Users\Alice\App", r"C:\Users\Alice\App"));
+        assert!(!paths_equal("/Users/Alice/App", "/Users/alice/App"));
+
+        assert!(is_within(r"c:/users/alice/ws/app", r"C:\Users\Alice"));
+        assert_eq!(
+            resolve_relative_path(r"C:\Users\Alice\workspace", r"..\repos\app-a\"),
+            r"C:\Users\Alice\repos\app-a"
+        );
+        assert_eq!(
+            join_path(r"C:\Users\Alice\workspace", ".openidea/workspace.json"),
+            r"C:\Users\Alice\workspace\.openidea\workspace.json"
+        );
     }
 }
