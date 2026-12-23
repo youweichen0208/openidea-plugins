@@ -421,6 +421,62 @@ $sw = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
 $sw.WriteLine($dir)
 $sw.Flush()"#;
 
+/// Deletes only a managed workspace's symlinks, manifest, and empty directories.
+/// Real files, real project directories, and symlinked workspace roots are rejected.
+pub const DELETE_WORKSPACE_SCRIPT: &str = r#"set -eu
+dir="$1"
+case "$dir" in
+  "~") dir="$HOME" ;;
+  "~/"*) dir="$HOME/${dir#\~/}" ;;
+esac
+[ -d "$dir" ] && [ ! -L "$dir" ] || { echo 'Workspace directory is missing or is a symlink.' >&2; exit 1; }
+manifest="$dir/.openidea/workspace.json"
+[ -f "$manifest" ] && [ ! -L "$dir/.openidea" ] || { echo 'Managed workspace manifest is missing.' >&2; exit 1; }
+for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  [ "$entry" = "$dir/.openidea" ] && continue
+  [ -L "$entry" ] || { echo "Refusing to delete real file or directory: $entry" >&2; exit 2; }
+done
+for entry in "$dir/.openidea"/* "$dir/.openidea"/.[!.]* "$dir/.openidea"/..?*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  [ "$entry" = "$manifest" ] || { echo "Refusing to delete workspace metadata: $entry" >&2; exit 2; }
+done
+for entry in "$dir"/*; do
+  if [ -L "$entry" ]; then rm -- "$entry"; fi
+done
+rm -- "$manifest"
+rmdir "$dir/.openidea" "$dir"
+printf '%s\n' "$dir""#;
+
+/// PowerShell equivalent of [`DELETE_WORKSPACE_SCRIPT`], taking `{ dir }` as UTF-8 JSON on stdin.
+pub const DELETE_WORKSPACE_PS_SCRIPT: &str = r#"$ErrorActionPreference='Stop'
+$u=New-Object System.Text.UTF8Encoding($false)
+$sr=New-Object System.IO.StreamReader([Console]::OpenStandardInput(),$u)
+$p=ConvertFrom-Json -InputObject $sr.ReadToEnd();$sr.Dispose()
+function Resolve-WinPath([string]$s){
+  $h=$env:USERPROFILE;if([string]::IsNullOrEmpty($h)){$h=$HOME}
+  if($s -eq '~'){$s=$h}elseif($s.StartsWith('~/') -or $s.StartsWith('~\')){$s=Join-Path $h ($s.Substring(2))}
+  return $s.Replace('/','\').TrimEnd('\')
+}
+function Test-Reparse([System.IO.FileSystemInfo]$i){return (($i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)}
+$dir=Resolve-WinPath([string]$p.dir)
+$root=Get-Item -LiteralPath $dir -Force
+if((Test-Reparse $root) -or -not($root.PSIsContainer)){throw 'Workspace directory is missing or is a reparse point.'}
+$meta=Join-Path $dir '.openidea';$manifest=Join-Path $meta 'workspace.json'
+$metaInfo=Get-Item -LiteralPath $meta -Force
+if((Test-Reparse $metaInfo) -or -not[System.IO.File]::Exists($manifest)){throw 'Managed workspace manifest is missing.'}
+$items=@($root.GetFileSystemInfos())
+foreach($i in $items){if($i.Name -ne '.openidea' -and -not(Test-Reparse $i)){throw "Refusing to delete real file or directory: $($i.FullName)"}}
+foreach($i in @($metaInfo.GetFileSystemInfos())){if($i.Name -ne 'workspace.json'){throw "Refusing to delete workspace metadata: $($i.FullName)"}}
+foreach($i in $items){
+  if($i.Name -eq '.openidea'){continue}
+  if(($i.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0){[System.IO.Directory]::Delete($i.FullName,$false)}else{[System.IO.File]::Delete($i.FullName)}
+}
+[System.IO.File]::Delete($manifest)
+[System.IO.Directory]::Delete($meta,$false)
+[System.IO.Directory]::Delete($dir,$false)
+$sw=New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(),$u);$sw.WriteLine($dir);$sw.Flush()"#;
+
 /// Produces a clean, cross-platform directory name from a workspace name (preserving Unicode
 /// letters/digits such as Chinese names while replacing separators and unsafe chars with `-`).
 pub fn sanitize_slug(name: &str) -> String {
@@ -769,6 +825,24 @@ pub fn create_workspace_powershell_command(
     (args, payload)
 }
 
+/// Builds the argument vector for safely deleting a managed workspace with `sh`.
+pub fn delete_workspace_command_args(dir: &str) -> Vec<String> {
+    vec!["-c".into(), DELETE_WORKSPACE_SCRIPT.into(), "_".into(), dir.to_owned()]
+}
+
+/// Builds `(args, stdin_json)` for safely deleting a managed workspace with PowerShell.
+pub fn delete_workspace_powershell_command(dir: &str) -> (Vec<String>, String) {
+    let args = vec![
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-Command".into(),
+        DELETE_WORKSPACE_PS_SCRIPT.into(),
+    ];
+    (args, serde_json::json!({ "dir": dir }).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +1013,104 @@ mod tests {
             "CREATE_WORKSPACE_PS_SCRIPT too large: {}",
             CREATE_WORKSPACE_PS_SCRIPT.len()
         );
+        assert!(
+            DELETE_WORKSPACE_SCRIPT.len() <= MAX_ARG_BYTES,
+            "DELETE_WORKSPACE_SCRIPT too large: {}",
+            DELETE_WORKSPACE_SCRIPT.len()
+        );
+        assert!(
+            DELETE_WORKSPACE_PS_SCRIPT.len() <= MAX_ARG_BYTES,
+            "DELETE_WORKSPACE_PS_SCRIPT too large: {}",
+            DELETE_WORKSPACE_PS_SCRIPT.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_script_adds_and_removes_links_without_touching_original_projects() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let base = std::env::temp_dir().join(format!("openidea-ws-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project_a = base.join("original-a");
+        let project_b = base.join("original-b");
+        let workspace = base.join("managed-workspace");
+        std::fs::create_dir_all(project_a.clone()).unwrap();
+        std::fs::create_dir_all(project_b.clone()).unwrap();
+        std::fs::write(project_a.join("README.md"), "a").unwrap();
+        std::fs::write(project_b.join("README.md"), "b").unwrap();
+
+        let mut plan = ProjectionPlan {
+            container_root: None,
+            dir: workspace.to_string_lossy().into_owned(),
+            links: assign_link_names(&[project_a.to_string_lossy().into_owned(), project_b.to_string_lossy().into_owned()]),
+            workspace_json: Some("two-projects".into()),
+        };
+        let run = |plan: &ProjectionPlan| {
+            let mut child = Command::new("sh")
+                .args(sync_command_args(plan))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(plan.workspace_json.as_deref().unwrap().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let out = run(&plan);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_link(workspace.join("original-a")).unwrap(), project_a);
+        assert_eq!(std::fs::read_link(workspace.join("original-b")).unwrap(), project_b);
+
+        plan.links = assign_link_names(&[project_a.to_string_lossy().into_owned()]);
+        plan.workspace_json = Some("one-project".into());
+        let out = run(&plan);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(workspace.join("original-a").exists());
+        assert!(!workspace.join("original-b").exists());
+        assert_eq!(std::fs::read_to_string(project_a.join("README.md")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(project_b.join("README.md")).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(workspace.join(".openidea/workspace.json")).unwrap(), "one-project\n");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_workspace_script_preserves_originals_and_rejects_real_files() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!("openidea-ws-delete-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("original-project");
+        let workspace = base.join("managed-workspace");
+        std::fs::create_dir_all(project.clone()).unwrap();
+        std::fs::create_dir_all(workspace.join(".openidea")).unwrap();
+        std::fs::write(project.join("README.md"), "original").unwrap();
+        std::fs::write(workspace.join(".openidea/workspace.json"), "{}").unwrap();
+        symlink(&project, workspace.join("project")).unwrap();
+
+        let args = delete_workspace_command_args(workspace.to_str().unwrap());
+        let out = Command::new("sh").args(&args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!workspace.exists());
+        assert_eq!(std::fs::read_to_string(project.join("README.md")).unwrap(), "original");
+
+        std::fs::create_dir_all(workspace.join(".openidea")).unwrap();
+        std::fs::write(workspace.join(".openidea/workspace.json"), "{}").unwrap();
+        std::fs::write(workspace.join("notes.txt"), "keep").unwrap();
+        let out = Command::new("sh").args(&args).output().unwrap();
+        assert!(!out.status.success());
+        assert_eq!(std::fs::read_to_string(workspace.join("notes.txt")).unwrap(), "keep");
+        assert!(workspace.join(".openidea/workspace.json").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(windows)]
