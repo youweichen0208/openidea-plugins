@@ -62,6 +62,8 @@ pub struct WorkspacePlugin {
     synced_fingerprints: BTreeMap<String, String>,
     /// Last link-sync state per project root, surfaced in `Workspace: Show Info` and the sidebar status line.
     sync_states: BTreeMap<String, SyncState>,
+    /// Generic Container Workspace roots already switched/prompted to their named directory this session.
+    switched_from: BTreeSet<String>,
     /// Tree item keys currently collapsed by the user in the Workspace panel.
     collapsed: BTreeSet<String>,
     /// Ensures background sync notifies at most once per session when the platform shell capability is not granted.
@@ -78,6 +80,7 @@ struct Settings {
     attach_on_click: bool,
     isolated_mode: IsolatedMode,
     isolated_dir: String,
+    auto_switch_named_workspace: bool,
     open_in_new_window: bool,
 }
 
@@ -106,6 +109,7 @@ impl Settings {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_WORKSPACES_BASE.to_owned());
+        let auto_switch_named_workspace = host::setting_bool("autoSwitchNamedWorkspace").unwrap_or(true);
         let open_in_new_window = host::setting_bool("openInNewWindow").unwrap_or(false);
 
         Self {
@@ -116,6 +120,7 @@ impl Settings {
             attach_on_click,
             isolated_mode,
             isolated_dir,
+            auto_switch_named_workspace,
             open_in_new_window,
         }
     }
@@ -204,6 +209,48 @@ fn is_untrusted_project_error(msg: &str) -> bool {
     lower.contains("not trusted") || lower.contains("restricted mode")
 }
 
+fn is_missing_path_pin_error(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("not found on path")
+}
+
+fn container_folder_name_differs(project_root: &str, native: &NativeMode) -> bool {
+    match native {
+        NativeMode::Container { name, members } if !members.is_empty() && !name.trim().is_empty() => {
+            sanitize_slug(basename(project_root)).to_lowercase() != sanitize_slug(name).to_lowercase()
+        }
+        _ => false,
+    }
+}
+
+/// Filters out single-project entries that are mounted members of an open Container or Attached
+/// workspace (OpenIDEA's `host::projects()` includes both window roots and all member roots).
+fn top_level_workspace_indices(items: &[(String, NativeMode)]) -> Vec<usize> {
+    let mut member_keys: BTreeSet<String> = BTreeSet::new();
+    for (_, native) in items {
+        match native {
+            NativeMode::Container { members, .. } => {
+                for m in members {
+                    member_keys.insert(path_key(m));
+                }
+            }
+            NativeMode::Attached { members, .. } => {
+                for m in members.iter().skip(1) {
+                    member_keys.insert(path_key(m));
+                }
+            }
+            NativeMode::Single => {}
+        }
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, (root, native))| {
+            !matches!(native, NativeMode::Single) || !member_keys.contains(&path_key(root))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn notify_permission_required(title: &str, body: &str) {
     let actions = [NotificationAction::new("Open Permissions…", "open-permissions")];
     if host::notify_with_actions(NotificationLevel::Warning, title, body, &actions).is_err() {
@@ -214,7 +261,7 @@ fn notify_permission_required(title: &str, body: &str) {
 impl Plugin for WorkspacePlugin {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         let _ = host::subscribe_paths("files-changed", &[WORKSPACE_FILE]);
-        let (_, waiting_for_trust) = self.sync_all_open_workspaces(false);
+        let (_, waiting_for_trust) = self.sync_all_open_workspaces(false, false);
         self.update_trust_retry_timer(waiting_for_trust, false);
         Ok(())
     }
@@ -242,6 +289,7 @@ impl Plugin for WorkspacePlugin {
                     let key = path_key(closed_root);
                     self.synced_fingerprints.remove(&key);
                     self.sync_states.remove(&key);
+                    self.switched_from.remove(&key);
                     self.trust_retry_attempts = 0;
                     project_closed = true;
                 }
@@ -271,12 +319,23 @@ impl Plugin for WorkspacePlugin {
                 if let Ok(Some((project, project_root))) = self.try_active_project(ctx) {
                     let state = self.sync_project_workspace(&project, &project_root, false, force);
                     self.update_status_bar(&project, &project_root, true);
+                    let synced_dir = match &state {
+                        Some(SyncState::Synced(dir)) => Some(dir.clone()),
+                        None => match self.sync_states.get(&path_key(&project_root)) {
+                            Some(SyncState::Synced(dir)) => Some(dir.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(dir) = synced_dir {
+                        self.maybe_switch_to_named_workspace(&project, &project_root, &dir);
+                    }
                     (
                         matches!(state, Some(SyncState::Synced(_))),
                         matches!(state, Some(SyncState::WaitingForTrust)),
                     )
                 } else {
-                    self.sync_all_open_workspaces(force)
+                    self.sync_all_open_workspaces(force, true)
                 };
             self.update_trust_retry_timer(waiting_for_trust, is_trust_retry);
             if force || changed {
@@ -305,6 +364,7 @@ impl Plugin for WorkspacePlugin {
             "git-status" => self.cmd_git_status(ctx),
             "git-pull" => self.cmd_git_pull(ctx),
             "sync-links" => self.cmd_sync_links(ctx),
+            "switch-named-workspace" => self.cmd_switch_named_workspace(ctx),
             "show-info" => self.cmd_show_info(ctx),
             "view-reveal-project" => self.cmd_view_reveal_project(arg),
             "view-attach-project" => self.cmd_view_attach_project(ctx, arg),
@@ -414,7 +474,7 @@ impl Views for WorkspacePlugin {
             ),
         };
 
-        let v = View::new(Body::Tree(items))
+        let mut v = View::new(Body::Tree(items))
             .button(Button::new("add-project", "Add & Attach Project").icon("plus"))
             .button(Button::new("attach-all", "Attach Projects to Project View").icon("layers"))
             .button(Button::new("open-native-workspace", "Open / Manage Native Workspace").icon("folder"))
@@ -423,6 +483,11 @@ impl Views for WorkspacePlugin {
             .button(Button::new("git-pull", "Git Pull").icon("git-pull"))
             .button(Button::new("refresh", "Refresh").icon("refresh"))
             .status(&status);
+        if container_folder_name_differs(&project_root, &native) {
+            v = v.button(
+                Button::new("switch-named-workspace", &format!("Switch to `{root_label}`")).icon("folder"),
+            );
+        }
 
         Ok(v)
     }
@@ -445,6 +510,9 @@ impl Views for WorkspacePlugin {
                 }
                 "open-terminal" => {
                     self.cmd_open_terminal(ctx)?;
+                }
+                "switch-named-workspace" => {
+                    self.cmd_switch_named_workspace(ctx)?;
                 }
                 "git-status" => {
                     self.cmd_git_status(ctx)?;
@@ -516,6 +584,8 @@ impl WorkspacePlugin {
                 .description("Open a clean shell tab containing only this workspace's projects"),
             PickItem::new("sync-links", "Sync Isolated Workspace Links")
                 .description("Refresh the symlinked workspace directory to match current projects"),
+            PickItem::new("switch-named-workspace", "Switch to Named Workspace Directory")
+                .description("Open the materialized ~/.openidea/workspaces/<name> folder so built-in terminals show pwd = <name>"),
             PickItem::new("open-workspace", "Open Workspace Panel")
                 .description("Reveal the Workspace sidebar panel"),
             PickItem::new("set-workspace-root", "Set Workspace Root…")
@@ -705,25 +775,103 @@ impl WorkspacePlugin {
         let _ = host::storage::set(FALLBACK_HINT_KEY, "1");
     }
 
-    fn sync_all_open_workspaces(&mut self, force: bool) -> (bool, bool) {
+    fn sync_all_open_workspaces(&mut self, force: bool, interactive_event: bool) -> (bool, bool) {
         let Ok(open_projects) = host::projects() else {
             return (false, false);
         };
-        let mut any_synced = false;
-        let mut any_waiting = false;
-        for (i, project) in open_projects.into_iter().enumerate() {
+        // OpenIDEA's `host::projects()` returns both top-level window roots AND every mounted
+        // workspace member root (sorted alphabetically). Filter out member roots owned by an
+        // open Container/Attached workspace so we only sync top-level workspaces and never let
+        // a member clobber the global status bar.
+        let mut loaded: Vec<(Project, String, NativeMode)> = Vec::with_capacity(open_projects.len());
+        for project in open_projects {
             if let Ok(project_root) = project.root() {
-                match self.sync_project_workspace(&project, &project_root, false, force) {
-                    Some(SyncState::Synced(_)) => any_synced = true,
-                    Some(SyncState::WaitingForTrust) => any_waiting = true,
-                    _ => {}
-                }
-                if i == 0 {
-                    self.update_status_bar(&project, &project_root, false);
-                }
+                let native = read_native_mode(&project, &project_root);
+                loaded.push((project, project_root, native));
             }
         }
+        let meta: Vec<(String, NativeMode)> = loaded
+            .iter()
+            .map(|(_, root, native)| (root.clone(), native.clone()))
+            .collect();
+        let top_indices = top_level_workspace_indices(&meta);
+        let single_window = top_indices.len() == 1;
+        let mut any_synced = false;
+        let mut any_waiting = false;
+        let mut status_updated = false;
+        for &idx in &top_indices {
+            let (project, project_root, native) = &loaded[idx];
+            let state = self.sync_project_workspace(project, project_root, false, force);
+            match &state {
+                Some(SyncState::Synced(dir)) => {
+                    any_synced = true;
+                    if interactive_event && single_window {
+                        self.maybe_switch_to_named_workspace(project, project_root, dir);
+                    }
+                }
+                Some(SyncState::WaitingForTrust) => any_waiting = true,
+                None if interactive_event && single_window => {
+                    if let Some(SyncState::Synced(dir)) = self.sync_states.get(&path_key(project_root)).cloned() {
+                        self.maybe_switch_to_named_workspace(project, project_root, &dir);
+                    }
+                }
+                _ => {}
+            }
+            if !status_updated && !matches!(native, NativeMode::Single) {
+                self.update_status_bar(project, project_root, false);
+                status_updated = true;
+            }
+        }
+        if !status_updated
+            && let Some(&first_idx) = top_indices.first()
+        {
+            let (project, project_root, _) = &loaded[first_idx];
+            self.update_status_bar(project, project_root, false);
+        }
         (any_synced, any_waiting)
+    }
+
+    /// When a native Container Workspace lives in a generic folder whose name differs from its
+    /// configured workspace name (e.g. `D:\workspace` named `"my-ws"`), OpenIDEA's default `Local`
+    /// terminal tab hardcodes `newTab(project.root)` and ignores `settings.toml` `startDirectory`.
+    /// Switching the window to the materialized `~/.openidea/workspaces/<name>` directory makes
+    /// BOTH `pwd` (`<name>`) and `ls` (all configured projects) work in every terminal tab.
+    fn maybe_switch_to_named_workspace(&mut self, project: &Project, project_root: &str, synced_dir: &str) {
+        let settings = Settings::load();
+        let native = read_native_mode(project, project_root);
+        if !container_folder_name_differs(project_root, &native) || paths_equal(synced_dir, project_root) {
+            return;
+        }
+        let key = path_key(project_root);
+        if !self.switched_from.insert(key) {
+            return;
+        }
+        let name = workspace_root_label(&native, project_root);
+        if settings.auto_switch_named_workspace {
+            match host::open_project(synced_dir, false) {
+                Ok(()) => {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Workspace",
+                        &format!(
+                            "Switched to named workspace `{name}` (`{synced_dir}`) so built-in terminals start with `pwd` = `{name}` and `ls` lists your configured projects."
+                        ),
+                    );
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        let actions = [NotificationAction::new(
+            format!("Switch to {name}"),
+            "switch-named-workspace",
+        )];
+        let body = format!(
+            "Synced `{name}` at `{synced_dir}`. Switch to this workspace folder so built-in terminals show `pwd` = `{name}`."
+        );
+        if host::notify_with_actions(NotificationLevel::Info, "Workspace", &body, &actions).is_err() {
+            host::notify(NotificationLevel::Info, "Workspace", &body);
+        }
     }
 
     fn update_trust_retry_timer(&mut self, waiting_for_trust: bool, is_trust_retry: bool) {
@@ -1030,6 +1178,55 @@ impl WorkspacePlugin {
         Ok(Some(dir))
     }
 
+    fn cmd_switch_named_workspace(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        if !native.is_container() {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                "Switch to Named Workspace applies to OpenIDEA Container Workspaces. Use `New Isolated Workspace…` to create one.",
+            );
+            return Ok(None);
+        }
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        let Some(plan) = self.compute_projection(&resolved, &project_root, &native, &settings) else {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                "Add at least one project to this workspace first.",
+            );
+            return Ok(None);
+        };
+        let state = self.sync_projection(&project, &project_root, &plan, true, true);
+        let key = path_key(&project_root);
+        self.sync_states.insert(key.clone(), state.clone());
+        let SyncState::Synced(dir) = state else {
+            host::refresh_view(VIEW_ID);
+            return Ok(None);
+        };
+        self.synced_fingerprints.insert(key.clone(), fingerprint(&plan));
+        let name = workspace_root_label(&native, &project_root);
+        if paths_equal(&dir, &project_root) {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                &format!("Already open in named workspace `{name}` (`{dir}`)."),
+            );
+            return Ok(Some(dir));
+        }
+        sync_container_terminal_setting(&project, &dir);
+        self.switched_from.insert(key);
+        host::open_project(&dir, false)?;
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace",
+            &format!("Opened named workspace `{name}` at `{dir}`."),
+        );
+        Ok(Some(dir))
+    }
+
     fn compute_projection(
         &self,
         resolved: &Resolved,
@@ -1094,7 +1291,7 @@ impl WorkspacePlugin {
                 Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
                 Err(Error::Denied(cap)) => {
                     let sh_args = sync_command_args(plan);
-                    match project.run_process("sh", &sh_args, None) {
+                    match project.run_process("sh", &sh_args, plan.workspace_json.as_deref()) {
                         Ok(out) => Ok(out),
                         Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
                         Err(_) => Err(Error::Denied(cap)),
@@ -1102,13 +1299,20 @@ impl WorkspacePlugin {
                 }
                 Err(Error::NotFound(_)) => {
                     let sh_args = sync_command_args(plan);
-                    project.run_process("sh", &sh_args, None)
+                    project.run_process("sh", &sh_args, plan.workspace_json.as_deref())
+                }
+                Err(Error::Failed(msg)) if is_missing_path_pin_error(&msg) => {
+                    let sh_args = sync_command_args(plan);
+                    match project.run_process("sh", &sh_args, plan.workspace_json.as_deref()) {
+                        Ok(out) => Ok(out),
+                        Err(_) => Err(Error::Failed(msg)),
+                    }
                 }
                 Err(e) => Err(e),
             }
         } else {
             let args = sync_command_args(plan);
-            project.run_process("sh", &args, None)
+            project.run_process("sh", &args, plan.workspace_json.as_deref())
         };
 
         match run_result {
@@ -1697,7 +1901,7 @@ impl WorkspacePlugin {
             Some(SyncState::Synced(dir)) => format!("synced ({dir})"),
             Some(SyncState::WaitingForTrust) => "waiting for Project Trust".to_owned(),
             Some(SyncState::CapabilityDenied(cap)) => {
-                format!("permission required: grant optional `{cap}` in Settings › Plugins › Workspace")
+                format!("permission required: grant `{cap}` in Settings › Plugins › Workspace")
             }
             Some(SyncState::Failed(err)) => format!("failed ({err})"),
             None => "not synced yet (run Workspace: Sync Isolated Workspace Links)".to_owned(),
@@ -1705,12 +1909,14 @@ impl WorkspacePlugin {
 
         let mut out = format!(
             "=== Workspace Info ===\n\
+             Workspace name : {}\n\
              Workspace root : {}\n\
              Resolution     : {} (marker: {})\n\
              Native mode    : {}\n\
              Terminal dir   : {}\n\
              Link sync      : {}\n\
              Active project : {}\n\n",
+            workspace_root_label(&native, &resolved.root),
             resolved.root,
             resolved.source.label(),
             settings.marker,
@@ -2690,6 +2896,12 @@ mod tests {
             let payload: serde_json::Value = serde_json::from_str(stdin.unwrap()).unwrap();
             assert_eq!(payload["ws_root"], r"D:\workspace");
             assert_eq!(payload["iso_dir"], "~/.openidea/workspaces/my-ws");
+            assert!(
+                payload["workspace_json"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("\"name\": \"my-ws\"")
+            );
             assert_eq!(payload["links"][0]["name"], "api");
             assert_eq!(payload["links"][1]["name"], "my-wiki");
             Ok(ProcessOutput {
@@ -2709,13 +2921,17 @@ mod tests {
             &host.invocation(),
         );
         assert_eq!(host.process_runs().len(), 1);
+        assert_eq!(
+            host.opened_projects(),
+            vec![(r"C:\Users\alice\.openidea\workspaces\my-ws".into(), false)]
+        );
         let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
         assert_eq!(
             read_terminal_start_directory(&settings).as_deref(),
             Some(r"C:\Users\alice\.openidea\workspaces\my-ws")
         );
 
-        // Repeated `settings-changed` is an O(1) no-op (no loop, no redundant powershell run).
+        // Repeated `settings-changed` is an O(1) no-op (no loop, no redundant powershell run or open_project).
         plugin.handle_events(
             &[Event::Other {
                 kind: "settings-changed".into(),
@@ -2724,12 +2940,14 @@ mod tests {
             &host.invocation(),
         );
         assert_eq!(host.process_runs().len(), 1);
+        assert_eq!(host.opened_projects().len(), 1);
 
-        // Show Info reports the synced link state.
+        // Show Info reports the workspace name and synced link state.
         let info = plugin
             .run_command("show-info", &host.invocation(), None)
             .unwrap()
             .unwrap();
+        assert!(info.contains("Workspace name : my-ws"));
         assert!(info.contains(r"Link sync      : synced (C:\Users\alice\.openidea\workspaces\my-ws)"));
     }
 
@@ -2831,5 +3049,116 @@ mod tests {
 
         // Open Permissions action command executes cleanly.
         plugin.run_command("open-permissions", &host.invocation(), None).unwrap();
+    }
+
+    #[test]
+    fn manual_switch_mode_notifies_and_switch_command_opens_named_workspace() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "process:powershell",
+            "storage",
+        ]);
+        host.set_setting("autoSwitchNamedWorkspace", "false");
+        host.set_project_root(Some(r"D:\workspace"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"my-ws","projects":["D:/projects/api","D:/my-wiki"]}"#,
+        );
+        host.on_process("powershell", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Users\\alice\\.openidea\\workspaces\\my-ws\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".into(),
+                data: "[]".into(),
+            }],
+            &host.invocation(),
+        );
+        assert!(host.opened_projects().is_empty());
+        assert!(host.notifications().iter().any(|n| n.body.contains("Switch to this workspace folder")));
+
+        let switched = plugin
+            .run_command("switch-named-workspace", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(switched.as_deref(), Some(r"C:\Users\alice\.openidea\workspaces\my-ws"));
+        assert_eq!(
+            host.opened_projects(),
+            vec![(r"C:\Users\alice\.openidea\workspaces\my-ws".into(), false)]
+        );
+    }
+
+    #[test]
+    fn already_named_container_workspace_skips_materialization_and_switch() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "process:powershell",
+            "storage",
+        ]);
+        host.set_project_root(Some(r"C:\Users\alice\.openidea\workspaces\my-ws"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"my-ws","projects":["D:/projects/api","D:/my-wiki"]}"#,
+        );
+        host.on_process("powershell", |_args, stdin| {
+            let payload: serde_json::Value = serde_json::from_str(stdin.unwrap()).unwrap();
+            assert_eq!(payload["ws_root"], r"C:\Users\alice\.openidea\workspaces\my-ws");
+            assert_eq!(payload["iso_dir"], r"C:\Users\alice\.openidea\workspaces\my-ws");
+            assert_eq!(payload["workspace_json"], "");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Users\\alice\\.openidea\\workspaces\\my-ws\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".into(),
+                data: "[]".into(),
+            }],
+            &host.invocation(),
+        );
+        assert_eq!(host.process_runs().len(), 1);
+        assert!(host.opened_projects().is_empty());
+    }
+
+    #[test]
+    fn top_level_workspace_indices_filters_mounted_member_roots() {
+        let items = vec![
+            (r"D:\my-wiki".to_owned(), NativeMode::Single),
+            (r"D:\projects\api".to_owned(), NativeMode::Single),
+            (
+                r"D:\workspace".to_owned(),
+                NativeMode::Container {
+                    name: "my-ws".into(),
+                    members: vec!["D:/projects/api".into(), "D:/my-wiki".into()],
+                },
+            ),
+            (r"D:\standalone-other".to_owned(), NativeMode::Single),
+        ];
+        assert_eq!(top_level_workspace_indices(&items), vec![2, 3]);
+
+        let attached = vec![
+            (
+                r"D:\repos\app-a".to_owned(),
+                NativeMode::Attached {
+                    name: "app-a".into(),
+                    members: vec!["D:/repos/app-a".into(), "D:/repos/app-b".into()],
+                },
+            ),
+            (r"D:\repos\app-b".to_owned(), NativeMode::Single),
+        ];
+        assert_eq!(top_level_workspace_indices(&attached), vec![0]);
     }
 }

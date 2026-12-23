@@ -23,8 +23,8 @@ activation = [
 ]
 
 [capabilities]
-required = ["project.read", "project.write", "ide.commands", "storage", "events"]
-optional = ["fs.read:~/", "process:sh", "process:powershell", "process:git"]
+required = ["project.read", "project.write", "ide.commands", "storage", "events", "process:sh", "process:powershell"]
+optional = ["fs.read:~/", "process:git"]
 
 [capabilities.reasons]
 "project.read" = "Read the active project's root path and .openidea/workspace.json to detect mounted workspace members."
@@ -139,6 +139,13 @@ category = "Workspace"
 when = "projectOpen"
 
 [[contributes.commands]]
+id = "switch-named-workspace"
+title = "Workspace: Switch to Named Workspace Directory"
+icon = "folder"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
 id = "show-info"
 title = "Workspace: Show Info"
 category = "Workspace"
@@ -234,6 +241,10 @@ command = "sync-links"
 
 [[contributes.menus]]
 menu = "tools"
+command = "switch-named-workspace"
+
+[[contributes.menus]]
+menu = "tools"
 command = "add-project"
 
 [[contributes.menus]]
@@ -278,6 +289,11 @@ submenu = "Workspace"
 
 [[contributes.menus]]
 menu = "projectView.context"
+command = "switch-named-workspace"
+submenu = "Workspace"
+
+[[contributes.menus]]
+menu = "projectView.context"
 command = "git-status"
 submenu = "Workspace"
 
@@ -297,6 +313,12 @@ when = "viewItemKind == root"
 menu = "viewItem.context"
 view = "workspace"
 command = "sync-links"
+when = "viewItemKind == root"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "workspace"
+command = "switch-named-workspace"
 when = "viewItemKind == root"
 
 [[contributes.menus]]

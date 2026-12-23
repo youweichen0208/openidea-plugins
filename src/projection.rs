@@ -57,6 +57,10 @@ pub struct ProjectionPlan {
     pub dir: String,
     /// Ordered `(link_name, target_absolute_path)` pairs.
     pub links: Vec<(String, String)>,
+    /// Optional `.openidea/workspace.json` content materialized inside `dir` when `dir` is a
+    /// named isolated workspace copy whose physical Container folder had a different name
+    /// (e.g. `D:\workspace` named `"my-ws"` → `~/.openidea/workspaces/my-ws`).
+    pub workspace_json: Option<String>,
 }
 
 /// Static POSIX `sh` script (also resilient under Git Bash / MSYS2 / Cygwin on Windows) that:
@@ -140,6 +144,7 @@ sync_dir() {
 ws_root="$1"
 iso_dir="$2"
 shift 2
+ws_json="$(cat 2>/dev/null || true)"
 case "$iso_dir" in
   "~") iso_dir="$HOME" ;;
   "~/"*) iso_dir="$HOME/${iso_dir#\~/}" ;;
@@ -164,6 +169,14 @@ if [ -n "$ws_root" ] && [ "$(norm_cmp "$ws_root")" = "$(norm_cmp "$iso_dir")" ];
 fi
 if [ "$in_place" -eq 0 ] || [ "$same_dir" -eq 0 ]; then
   sync_dir "$iso_dir" "$@"
+  if [ -n "$ws_json" ]; then
+    mkdir -p -- "$iso_dir/.openidea"
+    ws_file="$iso_dir/.openidea/workspace.json"
+    cur_json="$(cat -- "$ws_file" 2>/dev/null || true)"
+    if [ "$cur_json" != "$ws_json" ]; then
+      printf '%s\n' "$ws_json" > "$ws_file"
+    fi
+  fi
   out_dir="$iso_dir"
 else
   out_dir="$ws_root"
@@ -252,111 +265,71 @@ else
 fi"#;
 
 /// Static Windows PowerShell script that reads UTF-8 JSON from stdin
-/// (`{ ws_root, iso_dir, links: [{ name, target }] }`), syncs NTFS directory junctions
-/// (without requiring administrator privileges or Developer Mode), and prints the resolved
-/// native Windows directory path as UTF-8 to stdout.
-pub const SYNC_PS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-$sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
-$raw = $sr.ReadToEnd()
+/// (`{ ws_root, iso_dir, workspace_json, links: [{ name, target }] }`), syncs NTFS directory
+/// junctions (without requiring administrator privileges or Developer Mode), optionally writes
+/// `<iso_dir>\.openidea\workspace.json` (UTF-8 without BOM) so `<iso_dir>` is a directly openable
+/// OpenIDEA Container Workspace, and prints the resolved native Windows path as UTF-8 to stdout.
+pub const SYNC_PS_SCRIPT: &str = r#"$ErrorActionPreference='Stop'
+$u=New-Object System.Text.UTF8Encoding($false)
+$sr=New-Object System.IO.StreamReader([Console]::OpenStandardInput(),$u)
+$p=ConvertFrom-Json -InputObject $sr.ReadToEnd()
 $sr.Dispose()
-$payload = ConvertFrom-Json -InputObject $raw
-function Resolve-WinPath([string]$p) {
-  if ([string]::IsNullOrEmpty($p)) { return '' }
-  if ($p -match '^[\\/]{2}\?[\\/]([A-Za-z]:.*)$') { $p = $Matches[1] }
-  $homeDir = $env:USERPROFILE
-  if ([string]::IsNullOrEmpty($homeDir)) { $homeDir = $HOME }
-  if ($p -eq '~') {
-    $p = $homeDir
-  } elseif ($p.StartsWith('~/') -or $p.StartsWith('~\')) {
-    $p = Join-Path $homeDir ($p.Substring(2))
-  }
-  $p = $p.Replace('/', '\')
-  if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }
-  return $p
+function RP([string]$s){
+  if([string]::IsNullOrEmpty($s)){return ''}
+  if($s -match '^[\\/]{2}\?[\\/]([A-Za-z]:.*)$'){$s=$Matches[1]}
+  $h=$env:USERPROFILE;if([string]::IsNullOrEmpty($h)){$h=$HOME}
+  if($s -eq '~'){$s=$h}elseif($s.StartsWith('~/') -or $s.StartsWith('~\')){$s=Join-Path $h ($s.Substring(2))}
+  $s=$s.Replace('/','\');if($s.Length -gt 3){$s=$s.TrimEnd('\')};return $s
 }
-function Test-Reparse([System.IO.FileSystemInfo]$item) {
-  return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+function IR([System.IO.FileSystemInfo]$i){return (($i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)}
+function RL([System.IO.FileSystemInfo]$i){
+  if(-not(IR $i)){return}
+  if(($i.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0){[System.IO.Directory]::Delete($i.FullName,$false)}else{[System.IO.File]::Delete($i.FullName)}
 }
-function Remove-LinkOnly([System.IO.FileSystemInfo]$item) {
-  if (-not (Test-Reparse $item)) { return }
-  if (($item.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
-    [System.IO.Directory]::Delete($item.FullName, $false)
-  } else {
-    [System.IO.File]::Delete($item.FullName)
-  }
+function GT([System.IO.FileSystemInfo]$i){
+  try{$t=@((Get-Item -LiteralPath $i.FullName -Force -ErrorAction Stop).Target)[0];if([string]::IsNullOrEmpty($t)){return ''};if($t.StartsWith('\??\')){$t=$t.Substring(4)};return(RP $t)}catch{return ''}
 }
-function Get-NormTarget([System.IO.FileSystemInfo]$item) {
-  try {
-    $gi = Get-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
-    $t = @($gi.Target)[0]
-    if ([string]::IsNullOrEmpty($t)) { return '' }
-    if ($t.StartsWith('\??\')) { $t = $t.Substring(4) }
-    return (Resolve-WinPath $t)
-  } catch {
-    return ''
-  }
-}
-function Sync-Dir([string]$d, $links) {
+function SD([string]$d,$ls){
   [void][System.IO.Directory]::CreateDirectory($d)
-  $wanted = @{}
-  foreach ($lnk in @($links)) {
-    if ($null -ne $lnk -and -not [string]::IsNullOrEmpty($lnk.name)) {
-      $wanted[$lnk.name.ToLowerInvariant()] = $true
-    }
+  $w=@{};foreach($l in @($ls)){if($null -ne $l -and -not[string]::IsNullOrEmpty($l.name)){$w[$l.name.ToLowerInvariant()]=$true}}
+  $m=@{};foreach($e in (New-Object System.IO.DirectoryInfo($d)).GetFileSystemInfos()){
+    if($e.Name.StartsWith('.')){continue}
+    $k=$e.Name.ToLowerInvariant()
+    if((IR $e) -and (-not $w.ContainsKey($k))){RL $e}else{$m[$k]=$e}
   }
-  $di = New-Object System.IO.DirectoryInfo($d)
-  $existingMap = @{}
-  foreach ($existing in $di.GetFileSystemInfos()) {
-    if ($existing.Name.StartsWith('.')) { continue }
-    $k = $existing.Name.ToLowerInvariant()
-    if ((Test-Reparse $existing) -and (-not $wanted.ContainsKey($k))) {
-      Remove-LinkOnly $existing
-    } else {
-      $existingMap[$k] = $existing
+  foreach($l in @($ls)){
+    if($null -eq $l -or [string]::IsNullOrEmpty($l.name) -or [string]::IsNullOrEmpty($l.target)){continue}
+    $t=RP $l.target;if(-not[System.IO.Directory]::Exists($t)){continue}
+    $k=$l.name.ToLowerInvariant()
+    if($m.ContainsKey($k)){
+      $o=$m[$k];if(-not(IR $o)){continue}
+      $ct=GT $o;if(($o.Name -ceq $l.name) -and (-not[string]::IsNullOrEmpty($ct)) -and ($ct -ieq $t)){continue}
+      RL $o
     }
-  }
-  foreach ($lnk in @($links)) {
-    if ($null -eq $lnk -or [string]::IsNullOrEmpty($lnk.name) -or [string]::IsNullOrEmpty($lnk.target)) { continue }
-    $target = Resolve-WinPath $lnk.target
-    if (-not [System.IO.Directory]::Exists($target)) { continue }
-    $k = $lnk.name.ToLowerInvariant()
-    if ($existingMap.ContainsKey($k)) {
-      $info = $existingMap[$k]
-      if (-not (Test-Reparse $info)) { continue }
-      $curTarget = Get-NormTarget $info
-      if (($info.Name -ceq $lnk.name) -and (-not [string]::IsNullOrEmpty($curTarget)) -and ($curTarget -ieq $target)) { continue }
-      Remove-LinkOnly $info
-    }
-    [void](New-Item -ItemType Junction -Path $d -Name $lnk.name -Target $target)
+    [void](New-Item -ItemType Junction -Path $d -Name $l.name -Target $t)
   }
 }
-$wsRoot = Resolve-WinPath ([string]$payload.ws_root)
-$isoDir = Resolve-WinPath ([string]$payload.iso_dir)
-$inPlace = $false
-if (-not [string]::IsNullOrEmpty($wsRoot) -and [System.IO.Directory]::Exists($wsRoot)) {
-  $standalone = $true
-  $wdi = New-Object System.IO.DirectoryInfo($wsRoot)
-  foreach ($entry in $wdi.GetFileSystemInfos()) {
-    if ($entry.Name.StartsWith('.')) { continue }
-    if (Test-Reparse $entry) { continue }
-    $standalone = $false
-    break
+$ws=RP([string]$p.ws_root);$iso=RP([string]$p.iso_dir);$ip=$false
+if(-not[string]::IsNullOrEmpty($ws) -and [System.IO.Directory]::Exists($ws)){
+  $st=$true
+  foreach($e in (New-Object System.IO.DirectoryInfo($ws)).GetFileSystemInfos()){
+    if($e.Name.StartsWith('.') -or (IR $e)){continue}
+    $st=$false;break
   }
-  if ($standalone) {
-    Sync-Dir $wsRoot $payload.links
-    $inPlace = $true
+  if($st){SD $ws $p.links;$ip=$true}
+}
+if((-not $ip) -or ($ws -ine $iso)){
+  SD $iso $p.links
+  $wj=[string]$p.workspace_json
+  if(-not[string]::IsNullOrEmpty($wj)){
+    $md=Join-Path $iso '.openidea';[void][System.IO.Directory]::CreateDirectory($md)
+    $wf=Join-Path $md 'workspace.json'
+    $cur=if([System.IO.File]::Exists($wf)){[System.IO.File]::ReadAllText($wf,$u)}else{''}
+    if($cur -cne $wj){[System.IO.File]::WriteAllText($wf,$wj,$u)}
   }
-}
-if ((-not $inPlace) -or ($wsRoot -ine $isoDir)) {
-  Sync-Dir $isoDir $payload.links
-  $outDir = $isoDir
-} else {
-  $outDir = $wsRoot
-}
-$sw = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
-$sw.WriteLine($outDir)
-$sw.Flush()"#;
+  $out=$iso
+}else{$out=$ws}
+$sw=New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(),$u);$sw.WriteLine($out);$sw.Flush()"#;
 
 /// Static Windows PowerShell script that reads UTF-8 JSON from stdin
 /// (`{ dir, workspace_json, links: [{ name, target }] }`), creates `<dir>\.openidea\workspace.json`
@@ -621,19 +594,37 @@ pub fn plan_projection(
     // If the Container Workspace's folder name ALREADY matches the workspace slug
     // (e.g. ~/workspaces/taurus for "taurus"), target that folder directly when standalone;
     // otherwise project under `<isolated_base_dir>/<slug>` (e.g. ~/.openidea/workspaces/taurusdb)
-    // while still syncing `container_root` in-place if `container_root` is standalone!
-    let dir = if native.is_container()
-        && sanitize_slug(basename(&norm_root)).to_lowercase() == slug.to_lowercase()
-    {
+    // and materialize `.openidea/workspace.json` there so switching to it makes built-in
+    // terminals show `pwd` = `<slug>` and `ls` = configured projects immediately.
+    let same_name_container =
+        native.is_container() && sanitize_slug(basename(&norm_root)).to_lowercase() == slug.to_lowercase();
+    let dir = if same_name_container {
         norm_root
     } else {
         join_path(normalize_path(isolated_base_dir), &slug)
+    };
+
+    let workspace_json = if native.is_container() && !same_name_container {
+        let ws_name = match native {
+            NativeMode::Container { name, .. } if !name.trim().is_empty() => name.trim().to_owned(),
+            _ => slug,
+        };
+        let projects_ipc: Vec<String> = links.iter().map(|(_, t)| t.replace('\\', "/")).collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "name": ws_name,
+            "projects": projects_ipc,
+        }))
+        .ok()
+    } else {
+        None
     };
 
     Some(ProjectionPlan {
         container_root,
         dir,
         links,
+        workspace_json,
     })
 }
 
@@ -687,6 +678,10 @@ pub fn fingerprint(plan: &ProjectionPlan) -> String {
         out.push('=');
         out.push_str(target);
     }
+    if let Some(wj) = &plan.workspace_json {
+        out.push('|');
+        out.push_str(wj);
+    }
     out
 }
 
@@ -724,6 +719,7 @@ pub fn sync_powershell_command(plan: &ProjectionPlan) -> (Vec<String>, String) {
     let payload = serde_json::json!({
         "ws_root": plan.container_root.clone().unwrap_or_default(),
         "iso_dir": plan.dir,
+        "workspace_json": plan.workspace_json.clone().unwrap_or_default(),
         "links": links,
     })
     .to_string();
@@ -1011,6 +1007,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws_root.join("my-wiki").join("README.md")).unwrap(), "wiki-ok");
         assert_eq!(std::fs::read_to_string(expected_iso.join("api").join("README.md")).unwrap(), "api-ok");
         assert_eq!(std::fs::read_to_string(expected_iso.join("my-wiki").join("README.md")).unwrap(), "wiki-ok");
+
+        // Verify materialized .openidea/workspace.json (UTF-8 without BOM) inside the named isolated directory.
+        let ws_json_bytes = std::fs::read(expected_iso.join(".openidea").join("workspace.json")).unwrap();
+        assert!(
+            !(ws_json_bytes.len() >= 3
+                && ws_json_bytes[0] == 0xEF
+                && ws_json_bytes[1] == 0xBB
+                && ws_json_bytes[2] == 0xBF),
+            "materialized workspace.json must not contain UTF-8 BOM"
+        );
+        let ws_json_text = String::from_utf8(ws_json_bytes).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&ws_json_text).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["name"], "测试空间");
+        assert_eq!(parsed["projects"].as_array().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&base);
     }
