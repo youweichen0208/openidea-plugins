@@ -156,22 +156,17 @@ jobs:
 
           ${{ steps.meta.outputs.change_notes }}
 
-          ### What's Fixed & Improved
-          - **Windows Native Directory Junctions**: Uses Windows PowerShell (`New-Item -ItemType Junction` via UTF-8 JSON stdin/stdout, no Administrator privileges or Developer Mode required) to create isolated workspace links, with automatic Git Bash `sh` (`cygpath -w` + `mklink /J`) fallback.
-          - **Built-in Terminal Sync for Native & Attached Workspaces**: Automatically updates `[terminal] startDirectory` in `.openidea/settings.toml` for both native Container Workspaces (`New Workspace`) and multi-root Attached Workspaces (`Add Project Folder…` / `Attach Projects`), and cleans up the managed entry when detaching back to a single project.
-          - **Unicode / Chinese Workspace Names**: Preserves Unicode letters and digits in workspace folder slugs instead of falling back to `workspace`, while guarding Windows reserved filenames (`CON`, `NUL`, `COM1`, etc.).
-          - **Windows Path Normalization & Junction Deduplication**: Normalizes `\\?\` prefixes, `/` vs `\` separators, drive/path casing, and relative `..` paths, and deduplicates junctions reported as directories in the Workspace sidebar.
-          - **Cross-Platform Capabilities & POSIX Tilde Fix**: Moves `process:sh` and `process:powershell` to optional capabilities so installation succeeds cleanly on every OS, and fixes POSIX `sh` tilde prefix stripping (`${iso_dir#\~/}`).
-
-          ## Installation
+          ## Installation & Upgrade
 
           1. Download `${{ steps.meta.outputs.archive }}` from the **Assets** section below.
           2. In OpenIDEA, go to **Settings › Plugins › Install Plugin from Disk…** and select the downloaded `.oiplugin` file.
              *(Note: community packages are unsigned; confirm the prompt to proceed.)*
           3. Reload or restart OpenIDEA when prompted.
-          4. Enable the optional shell capability in **Settings › Plugins › Workspace**:
+          4. **Important — Enable the optional shell capability** in **Settings › Plugins › Workspace** *(OpenIDEA leaves optional high-risk permissions unchecked by default on install/upgrade)*:
              - **Windows**: `process:powershell`
              - **macOS / Linux**: `process:sh`
+
+          > **Note for OpenIDEA v0.1.61**: Standalone workspaces (e.g. `D:\workspace`) receive in-place junctions immediately so `ls` shows all member projects right away. To have newly opened `+` terminal tabs start directly inside `C:\Users\<user>\.openidea\workspaces\<name>`, press `Ctrl+Alt+Shift+T` (`⌥⇧⌘T`) or reopen the workspace once after `.openidea/settings.toml` is written (OpenIDEA **v0.1.62+** hot-reloads `.openidea/settings.toml` automatically).
 
           ## Compatibility
 

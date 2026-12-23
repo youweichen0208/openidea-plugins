@@ -13,7 +13,7 @@ Integrate multi-project workspaces directly into OpenIDEA's native **Project** p
   - Enter a workspace name (e.g. `taurus`) and select its projects. The plugin creates `~/.openidea/workspaces/taurus` containing `.openidea/workspace.json` and symlinks to **only** those projects, then opens it.
   - OpenIDEA's built-in `+` Terminal immediately opens with `youweichen@Mac taurus %` and `ls` lists **only** that workspace's projects.
 - **Automatic Link & Built-in Terminal Sync (macOS, Linux & Windows)**:
-  - Activates on startup and watches `.openidea/workspace.json` (`on-event:files-changed`).
+  - Activates on startup and wakes automatically when workspaces are created, opened, trusted, or modified (`on-event:settings-changed`, `project-closed`, `files-changed`, `file-opened`).
   - Whenever projects are added/removed via **Manage Workspace…**, **Add Project Folder…**, or **Attach Projects**, automatically updates the clean `~/.openidea/workspaces/<name>` link directory (POSIX symlinks via `sh` on macOS/Linux; NTFS directory junctions via `powershell` on Windows — no Administrator privileges or Developer Mode needed) and syncs `[terminal] startDirectory` in `.openidea/settings.toml`.
   - Workspaces stored in shared folders (`~/projects`) or generic folders (`~/workspace`, `C:\Users\<user>\workspace`), including Unicode/Chinese workspace names, get a clean `<name>` prompt and isolated `ls` showing only that workspace's projects.
   - Press `⌥⇧⌘T` (`Ctrl+Alt+Shift+T`) anytime to open a fresh isolated workspace terminal tab immediately.
@@ -32,10 +32,11 @@ Priority order:
 
 ### From GitHub Releases (Recommended)
 
-1. Download the latest `youweichen.workspace-<version>.oiplugin` (e.g. `youweichen.workspace-0.1.1.oiplugin`) from the [Releases](https://github.com/youweichen0208/openidea-workspace-plugin/releases) page.
+1. Download the latest `youweichen.workspace-<version>.oiplugin` (e.g. `youweichen.workspace-0.1.2.oiplugin`) from the [Releases](https://github.com/youweichen0208/openidea-workspace-plugin/releases) page.
 2. In OpenIDEA, open **Settings › Plugins › Install Plugin from Disk…** and select the downloaded `.oiplugin` file.
    *(Note: community packages are unsigned, so OpenIDEA will show a standard confirmation prompt before installing.)*
-3. Reload or restart OpenIDEA when prompted, then enable optional `process:powershell` (Windows) or `process:sh` (macOS/Linux) in **Settings › Plugins › Workspace** for isolated workspace terminals.
+3. Reload or restart OpenIDEA when prompted, then enable optional **`process:powershell`** (Windows) or **`process:sh`** (macOS/Linux) in **Settings › Plugins › Workspace** (optional high-risk capabilities default to unchecked on install/upgrade).
+4. In OpenIDEA **v0.1.61**, after `.openidea/settings.toml` is first synced for a new workspace, reopen the workspace window (or press `Ctrl+Alt+Shift+T` / `⌥⇧⌘T`) to open terminals directly in `~/.openidea/workspaces/<name>`; in OpenIDEA **v0.1.62+**, `.openidea/settings.toml` hot-reloads automatically. Standalone workspaces (like `D:\workspace`) also receive in-place junctions immediately so `ls` lists every project right away.
 
 > Requires OpenIDEA **v0.1.61+** (plugin API `^1.22`).
 
