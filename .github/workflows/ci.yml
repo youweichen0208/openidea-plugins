@@ -160,7 +160,7 @@ jobs:
           $names1 = @(Get-ChildItem -LiteralPath $out1 | Sort-Object Name | ForEach-Object Name)
           if (($names1 -join ',') -ne 'app-a,app-b') { throw "Unexpected ls in isolated dir: $($names1 -join ',')" }
           $inPlaceNames1 = @(Get-ChildItem -LiteralPath $wsGeneric | Sort-Object Name | ForEach-Object Name)
-          if (($inPlaceNames1 -join ',') -ne 'app-a,app-b') { throw "Unexpected ls in standalone wsGeneric: $($inPlaceNames1 -join ',')" }
+          if (($inPlaceNames1 -join ',') -ne '.openidea,app-a,app-b') { throw "Unexpected ls in standalone wsGeneric: $($inPlaceNames1 -join ',')" }
           if ((Get-Content -LiteralPath (Join-Path $out1 'app-a\hello.txt') -Raw) -ne 'ok') { throw 'Junction read failed' }
           if ((Get-Content -LiteralPath (Join-Path $wsGeneric 'app-a\hello.txt') -Raw) -ne 'ok') { throw 'In-place junction read failed' }
 
