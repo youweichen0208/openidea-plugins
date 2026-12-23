@@ -274,52 +274,52 @@ $u=New-Object System.Text.UTF8Encoding($false)
 $sr=New-Object System.IO.StreamReader([Console]::OpenStandardInput(),$u)
 $p=ConvertFrom-Json -InputObject $sr.ReadToEnd()
 $sr.Dispose()
-function RP([string]$s){
+function Ws-Resolve([string]$s){
   if([string]::IsNullOrEmpty($s)){return ''}
   if($s -match '^[\\/]{2}\?[\\/]([A-Za-z]:.*)$'){$s=$Matches[1]}
   $h=$env:USERPROFILE;if([string]::IsNullOrEmpty($h)){$h=$HOME}
   if($s -eq '~'){$s=$h}elseif($s.StartsWith('~/') -or $s.StartsWith('~\')){$s=Join-Path $h ($s.Substring(2))}
   $s=$s.Replace('/','\');if($s.Length -gt 3){$s=$s.TrimEnd('\')};return $s
 }
-function IR([System.IO.FileSystemInfo]$i){return (($i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)}
-function RL([System.IO.FileSystemInfo]$i){
-  if(-not(IR $i)){return}
+function Ws-IsReparse([System.IO.FileSystemInfo]$i){return (($i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)}
+function Ws-DelLink([System.IO.FileSystemInfo]$i){
+  if(-not(Ws-IsReparse $i)){return}
   if(($i.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0){[System.IO.Directory]::Delete($i.FullName,$false)}else{[System.IO.File]::Delete($i.FullName)}
 }
-function GT([System.IO.FileSystemInfo]$i){
-  try{$t=@((Get-Item -LiteralPath $i.FullName -Force -ErrorAction Stop).Target)[0];if([string]::IsNullOrEmpty($t)){return ''};if($t.StartsWith('\??\')){$t=$t.Substring(4)};return(RP $t)}catch{return ''}
+function Ws-Target([System.IO.FileSystemInfo]$i){
+  try{$t=@((Get-Item -LiteralPath $i.FullName -Force -ErrorAction Stop).Target)[0];if([string]::IsNullOrEmpty($t)){return ''};if($t.StartsWith('\??\')){$t=$t.Substring(4)};return(Ws-Resolve $t)}catch{return ''}
 }
-function SD([string]$d,$ls){
+function Ws-SyncDir([string]$d,$ls){
   [void][System.IO.Directory]::CreateDirectory($d)
   $w=@{};foreach($l in @($ls)){if($null -ne $l -and -not[string]::IsNullOrEmpty($l.name)){$w[$l.name.ToLowerInvariant()]=$true}}
   $m=@{};foreach($e in (New-Object System.IO.DirectoryInfo($d)).GetFileSystemInfos()){
     if($e.Name.StartsWith('.')){continue}
     $k=$e.Name.ToLowerInvariant()
-    if((IR $e) -and (-not $w.ContainsKey($k))){RL $e}else{$m[$k]=$e}
+    if((Ws-IsReparse $e) -and (-not $w.ContainsKey($k))){Ws-DelLink $e}else{$m[$k]=$e}
   }
   foreach($l in @($ls)){
     if($null -eq $l -or [string]::IsNullOrEmpty($l.name) -or [string]::IsNullOrEmpty($l.target)){continue}
-    $t=RP $l.target;if(-not[System.IO.Directory]::Exists($t)){continue}
+    $t=Ws-Resolve $l.target;if(-not[System.IO.Directory]::Exists($t)){continue}
     $k=$l.name.ToLowerInvariant()
     if($m.ContainsKey($k)){
-      $o=$m[$k];if(-not(IR $o)){continue}
-      $ct=GT $o;if(($o.Name -ceq $l.name) -and (-not[string]::IsNullOrEmpty($ct)) -and ($ct -ieq $t)){continue}
-      RL $o
+      $o=$m[$k];if(-not(Ws-IsReparse $o)){continue}
+      $ct=Ws-Target $o;if(($o.Name -ceq $l.name) -and (-not[string]::IsNullOrEmpty($ct)) -and ($ct -ieq $t)){continue}
+      Ws-DelLink $o
     }
     [void](New-Item -ItemType Junction -Path $d -Name $l.name -Target $t)
   }
 }
-$ws=RP([string]$p.ws_root);$iso=RP([string]$p.iso_dir);$ip=$false
+$ws=Ws-Resolve([string]$p.ws_root);$iso=Ws-Resolve([string]$p.iso_dir);$ip=$false
 if(-not[string]::IsNullOrEmpty($ws) -and [System.IO.Directory]::Exists($ws)){
   $st=$true
   foreach($e in (New-Object System.IO.DirectoryInfo($ws)).GetFileSystemInfos()){
-    if($e.Name.StartsWith('.') -or (IR $e)){continue}
+    if($e.Name.StartsWith('.') -or (Ws-IsReparse $e)){continue}
     $st=$false;break
   }
-  if($st){SD $ws $p.links;$ip=$true}
+  if($st){Ws-SyncDir $ws $p.links;$ip=$true}
 }
 if((-not $ip) -or ($ws -ine $iso)){
-  SD $iso $p.links
+  Ws-SyncDir $iso $p.links
   $wj=[string]$p.workspace_json
   if(-not[string]::IsNullOrEmpty($wj)){
     $md=Join-Path $iso '.openidea';[void][System.IO.Directory]::CreateDirectory($md)
