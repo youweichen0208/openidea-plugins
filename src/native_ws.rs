@@ -79,7 +79,7 @@ pub fn parse_workspace_json(project_root: &str, raw: &str) -> Option<NativeMode>
         return None;
     }
     let root = normalize_path(project_root);
-    let mut members = Vec::with_capacity(parsed.projects.len());
+    let mut members: Vec<String> = Vec::with_capacity(parsed.projects.len());
     for entry in parsed.projects {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
