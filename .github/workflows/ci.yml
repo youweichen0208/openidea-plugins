@@ -120,6 +120,7 @@ jobs:
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = 'powershell.exe'
             $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
             $psi.RedirectStandardInput = $true
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
@@ -144,13 +145,13 @@ jobs:
             return $stdout.Trim()
           }
 
-          # 1) Generic standalone workspace + Chinese name -> junctions in BOTH wsGeneric and ~/.openidea/workspaces/测试工作区
+          # 1) Generic standalone workspace + Chinese name + forward-slash targets -> junctions in BOTH wsGeneric and ~/.openidea/workspaces/测试工作区
           $payload1 = @{
-            ws_root = $wsGeneric
+            ws_root = ($wsGeneric -replace '\\', '/')
             iso_dir = '~/.openidea/workspaces/测试工作区'
             links = @(
-              @{ name = 'app-a'; target = $projA },
-              @{ name = 'app-b'; target = $projB }
+              @{ name = 'app-a'; target = ($projA -replace '\\', '/') },
+              @{ name = 'app-b'; target = ($projB -replace '\\', '/') }
             )
           } | ConvertTo-Json -Depth 4
           $out1 = Invoke-WinPs $syncPs $payload1 $fakeHome
@@ -158,7 +159,10 @@ jobs:
           if ($out1 -ne $expected1) { throw "Expected '$expected1', got '$out1'" }
           $names1 = @(Get-ChildItem -LiteralPath $out1 | Sort-Object Name | ForEach-Object Name)
           if (($names1 -join ',') -ne 'app-a,app-b') { throw "Unexpected ls in isolated dir: $($names1 -join ',')" }
+          $inPlaceNames1 = @(Get-ChildItem -LiteralPath $wsGeneric | Sort-Object Name | ForEach-Object Name)
+          if (($inPlaceNames1 -join ',') -ne 'app-a,app-b') { throw "Unexpected ls in standalone wsGeneric: $($inPlaceNames1 -join ',')" }
           if ((Get-Content -LiteralPath (Join-Path $out1 'app-a\hello.txt') -Raw) -ne 'ok') { throw 'Junction read failed' }
+          if ((Get-Content -LiteralPath (Join-Path $wsGeneric 'app-a\hello.txt') -Raw) -ne 'ok') { throw 'In-place junction read failed' }
 
           # 2) Remove app-b from workspace -> junction removed without deleting real target files
           $payload2 = @{

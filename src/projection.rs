@@ -922,4 +922,96 @@ mod tests {
         ));
         assert!(!is_managed_isolated_dir(r"D:\custom\dir", DEFAULT_WORKSPACES_BASE));
     }
+
+    #[test]
+    fn projection_scripts_fit_within_openidea_max_arg_bytes() {
+        // OpenIDEA enforces MAX_ARG_BYTES = 4096 per process argument in wit_host.rs.
+        const MAX_ARG_BYTES: usize = 4096;
+        assert!(SYNC_SCRIPT.len() <= MAX_ARG_BYTES, "SYNC_SCRIPT too large: {}", SYNC_SCRIPT.len());
+        assert!(
+            CREATE_WORKSPACE_SCRIPT.len() <= MAX_ARG_BYTES,
+            "CREATE_WORKSPACE_SCRIPT too large: {}",
+            CREATE_WORKSPACE_SCRIPT.len()
+        );
+        assert!(
+            SYNC_PS_SCRIPT.len() <= MAX_ARG_BYTES,
+            "SYNC_PS_SCRIPT too large: {}",
+            SYNC_PS_SCRIPT.len()
+        );
+        assert!(
+            CREATE_WORKSPACE_PS_SCRIPT.len() <= MAX_ARG_BYTES,
+            "CREATE_WORKSPACE_PS_SCRIPT too large: {}",
+            CREATE_WORKSPACE_PS_SCRIPT.len()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_sync_matches_openidea_create_no_window_spawn() {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let base = std::env::temp_dir().join(format!("openidea-ws-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws_root = base.join("workspace");
+        let proj_api = base.join("projects").join("api");
+        let proj_wiki = base.join("my-wiki");
+        for dir in [ws_root.join(".openidea"), proj_api.clone(), proj_wiki.clone()] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(proj_api.join("README.md"), "api-ok").unwrap();
+        std::fs::write(proj_wiki.join("README.md"), "wiki-ok").unwrap();
+
+        // Pass forward-slash target paths (the exact format OpenIDEA writes in workspace.json).
+        let api_ipc = proj_api.to_string_lossy().replace('\\', "/");
+        let wiki_ipc = proj_wiki.to_string_lossy().replace('\\', "/");
+        let ws_ipc = ws_root.to_string_lossy().replace('\\', "/");
+
+        let native = NativeMode::Container {
+            name: "测试空间".into(),
+            members: vec![api_ipc, wiki_ipc],
+        };
+        let plan = plan_projection(
+            IsolatedMode::Auto,
+            &native,
+            &ws_ipc,
+            native.members(),
+            false,
+            DEFAULT_WORKSPACES_BASE,
+        )
+        .unwrap();
+        let (args, stdin_json) = sync_powershell_command(&plan);
+
+        let mut child = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("USERPROFILE", &fake_home)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn powershell");
+        child.stdin.take().unwrap().write_all(stdin_json.as_bytes()).unwrap();
+        let out = child.wait_with_output().expect("wait powershell");
+        assert!(
+            out.status.success(),
+            "powershell failed ({:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let resolved = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let expected_iso = fake_home.join(".openidea").join("workspaces").join("测试空间");
+        assert_eq!(resolved, expected_iso.to_string_lossy());
+
+        // Verify junctions exist in BOTH D:\workspace (in-place) and the named isolated directory.
+        assert_eq!(std::fs::read_to_string(ws_root.join("api").join("README.md")).unwrap(), "api-ok");
+        assert_eq!(std::fs::read_to_string(ws_root.join("my-wiki").join("README.md")).unwrap(), "wiki-ok");
+        assert_eq!(std::fs::read_to_string(expected_iso.join("api").join("README.md")).unwrap(), "api-ok");
+        assert_eq!(std::fs::read_to_string(expected_iso.join("my-wiki").join("README.md")).unwrap(), "wiki-ok");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

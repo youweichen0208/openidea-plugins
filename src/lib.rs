@@ -17,8 +17,8 @@ use git::{PullOutcome, format_pull_report, format_status_table, parse_status, pu
 use native_ws::{NativeMode, WORKSPACE_FILE, parse_workspace_json};
 use openidea_plugin::views::{Body, Button, TreeItem, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Error, Event, FileKind, Invocation, NotificationLevel, PickItem, Plugin, Project, StatusItem, host,
-    register_plugin,
+    Context, Error, Event, FileKind, Invocation, NotificationAction, NotificationLevel, PickItem, Plugin, Project,
+    StatusItem, host, register_plugin,
 };
 use projection::{
     DEFAULT_WORKSPACES_BASE, IsolatedMode, ProjectionPlan, assign_link_names, create_workspace_command_args,
@@ -42,6 +42,17 @@ const OUTPUT_CHANNEL: &str = "Workspace";
 const FALLBACK_HINT_KEY: &str = "workspace.fallback_hint_shown";
 const DEFAULT_MARKER: &str = ".openidea-workspace";
 const DEFAULT_MAX_LEVELS_UP: usize = 5;
+const SYNC_TIMER_ID: &str = "workspace-sync";
+const TRUST_RETRY_TIMER_ID: &str = "workspace-trust-retry";
+const MAX_TRUST_RETRIES: u8 = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SyncState {
+    Synced(String),
+    WaitingForTrust,
+    CapabilityDenied(String),
+    Failed(String),
+}
 
 #[derive(Default)]
 pub struct WorkspacePlugin {
@@ -49,10 +60,14 @@ pub struct WorkspacePlugin {
     git_summaries: BTreeMap<String, String>,
     /// Last synced projection fingerprint per project root so repeated wakeup events are O(1) no-ops.
     synced_fingerprints: BTreeMap<String, String>,
+    /// Last link-sync state per project root, surfaced in `Workspace: Show Info` and the sidebar status line.
+    sync_states: BTreeMap<String, SyncState>,
     /// Tree item keys currently collapsed by the user in the Workspace panel.
     collapsed: BTreeSet<String>,
     /// Ensures background sync notifies at most once per session when the platform shell capability is not granted.
     shell_permission_hint_shown: bool,
+    /// Bounded retry counter while waiting for a newly opened workspace to be trusted.
+    trust_retry_attempts: u8,
 }
 
 struct Settings {
@@ -184,16 +199,31 @@ fn workspace_root_label<'a>(native: &'a NativeMode, workspace_root: &'a str) -> 
     }
 }
 
+fn is_untrusted_project_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not trusted") || lower.contains("restricted mode")
+}
+
+fn notify_permission_required(title: &str, body: &str) {
+    let actions = [NotificationAction::new("Open Permissions…", "open-permissions")];
+    if host::notify_with_actions(NotificationLevel::Warning, title, body, &actions).is_err() {
+        host::notify(NotificationLevel::Warning, title, body);
+    }
+}
+
 impl Plugin for WorkspacePlugin {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         let _ = host::subscribe_paths("files-changed", &[WORKSPACE_FILE]);
-        self.sync_all_open_workspaces(false);
+        let (_, waiting_for_trust) = self.sync_all_open_workspaces(false);
+        self.update_trust_retry_timer(waiting_for_trust, false);
         Ok(())
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         let mut force = false;
         let mut should_check = false;
+        let mut project_closed = false;
+        let mut is_trust_retry = false;
         for ev in events {
             match ev {
                 Event::FilesChanged(fc) => {
@@ -208,20 +238,47 @@ impl Plugin for WorkspacePlugin {
                         should_check = true;
                     }
                 }
-                Event::EditorFocused(_) | Event::VcsChanged(_) | Event::Other { .. } => {
+                Event::ProjectClosed(closed_root) => {
+                    let key = path_key(closed_root);
+                    self.synced_fingerprints.remove(&key);
+                    self.sync_states.remove(&key);
+                    self.trust_retry_attempts = 0;
+                    project_closed = true;
+                }
+                Event::Timer(id) => {
+                    if id == TRUST_RETRY_TIMER_ID {
+                        is_trust_retry = true;
+                    }
+                    should_check = true;
+                }
+                Event::FileOpened(_)
+                | Event::EditorFocused(_)
+                | Event::VcsChanged(_)
+                | Event::Other { .. } => {
                     should_check = true;
                 }
                 _ => {}
             }
         }
+        if project_closed {
+            // Same-window project switches close the old project before opening the new one;
+            // schedule a follow-up check so the newly opened workspace syncs even if
+            // `settings-changed` carries no diff for this window.
+            let _ = host::schedule(SYNC_TIMER_ID, 1500);
+        }
         if should_check {
-            let changed = if let Ok(Some((project, project_root))) = self.try_active_project(ctx) {
-                let c = self.sync_project_workspace(&project, &project_root, false, force).is_some();
-                self.update_status_bar(&project, &project_root, true);
-                c
-            } else {
-                self.sync_all_open_workspaces(force)
-            };
+            let (changed, waiting_for_trust) =
+                if let Ok(Some((project, project_root))) = self.try_active_project(ctx) {
+                    let state = self.sync_project_workspace(&project, &project_root, false, force);
+                    self.update_status_bar(&project, &project_root, true);
+                    (
+                        matches!(state, Some(SyncState::Synced(_))),
+                        matches!(state, Some(SyncState::WaitingForTrust)),
+                    )
+                } else {
+                    self.sync_all_open_workspaces(force)
+                };
+            self.update_trust_retry_timer(waiting_for_trust, is_trust_retry);
             if force || changed {
                 host::refresh_view(VIEW_ID);
             }
@@ -231,6 +288,10 @@ impl Plugin for WorkspacePlugin {
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "open-workspace" => self.cmd_open_workspace(),
+            "open-permissions" => {
+                host::open_permissions()?;
+                Ok(None)
+            }
             "workspace" => self.run_menu(ctx),
             "open-terminal" => self.cmd_open_terminal(ctx),
             "attach-all" => self.cmd_attach_all(ctx),
@@ -324,18 +385,33 @@ impl Views for WorkspacePlugin {
         }
 
         let mounted_count = entries.iter().filter(|e| e.is_mounted).count();
-        let status = if fs_denied {
-            format!(
+        let sync_state = self.sync_states.get(&path_key(&project_root));
+        let status = match sync_state {
+            Some(SyncState::CapabilityDenied(cap)) => format!(
+                "{} projects ({} in Project) · grant optional `{cap}` in Settings › Plugins › Workspace for isolated terminal links",
+                entries.len(),
+                mounted_count
+            ),
+            Some(SyncState::WaitingForTrust) => format!(
+                "{} projects ({} in Project) · trust this project to sync isolated terminal links",
+                entries.len(),
+                mounted_count
+            ),
+            Some(SyncState::Failed(err)) => format!(
+                "{} projects ({} in Project) · link sync failed ({err})",
+                entries.len(),
+                mounted_count
+            ),
+            _ if fs_denied => format!(
                 "{} projects ({} in Project) · grant optional `fs.read:~/` for auto-discovery",
                 entries.len(),
                 mounted_count
-            )
-        } else {
-            format!(
+            ),
+            _ => format!(
                 "{} projects ({} in Project) · double-click to reveal/attach in Project panel",
                 entries.len(),
                 mounted_count
-            )
+            ),
         };
 
         let v = View::new(Body::Tree(items))
@@ -629,22 +705,42 @@ impl WorkspacePlugin {
         let _ = host::storage::set(FALLBACK_HINT_KEY, "1");
     }
 
-    fn sync_all_open_workspaces(&mut self, force: bool) -> bool {
+    fn sync_all_open_workspaces(&mut self, force: bool) -> (bool, bool) {
         let Ok(open_projects) = host::projects() else {
-            return false;
+            return (false, false);
         };
-        let mut any = false;
+        let mut any_synced = false;
+        let mut any_waiting = false;
         for (i, project) in open_projects.into_iter().enumerate() {
             if let Ok(project_root) = project.root() {
-                if self.sync_project_workspace(&project, &project_root, false, force).is_some() {
-                    any = true;
+                match self.sync_project_workspace(&project, &project_root, false, force) {
+                    Some(SyncState::Synced(_)) => any_synced = true,
+                    Some(SyncState::WaitingForTrust) => any_waiting = true,
+                    _ => {}
                 }
                 if i == 0 {
                     self.update_status_bar(&project, &project_root, false);
                 }
             }
         }
-        any
+        (any_synced, any_waiting)
+    }
+
+    fn update_trust_retry_timer(&mut self, waiting_for_trust: bool, is_trust_retry: bool) {
+        if waiting_for_trust {
+            if is_trust_retry {
+                self.trust_retry_attempts = self.trust_retry_attempts.saturating_add(1);
+                if self.trust_retry_attempts < MAX_TRUST_RETRIES {
+                    let _ = host::schedule(TRUST_RETRY_TIMER_ID, 2500);
+                }
+            } else if self.trust_retry_attempts == 0 {
+                self.trust_retry_attempts = 1;
+                let _ = host::schedule(TRUST_RETRY_TIMER_ID, 2500);
+            }
+        } else if self.trust_retry_attempts > 0 {
+            self.trust_retry_attempts = 0;
+            host::cancel_schedule(TRUST_RETRY_TIMER_ID);
+        }
     }
 
     fn update_status_bar(&self, project: &Project, project_root: &str, per_window: bool) {
@@ -689,13 +785,14 @@ impl WorkspacePlugin {
         project_root: &str,
         notify_if_denied: bool,
         force: bool,
-    ) -> Option<String> {
+    ) -> Option<SyncState> {
         let settings = Settings::load();
         let native = read_native_mode(project, project_root);
         let resolved = self.resolve_workspace(project_root, &native, &settings);
         let key = path_key(project_root);
         let Some(plan) = self.compute_projection(&resolved, project_root, &native, &settings) else {
             self.synced_fingerprints.remove(&key);
+            self.sync_states.remove(&key);
             maybe_clear_managed_terminal_setting(project, &settings.isolated_dir);
             return None;
         };
@@ -705,21 +802,23 @@ impl WorkspacePlugin {
         }
         let should_notify =
             notify_if_denied || (!self.shell_permission_hint_shown && should_sync_terminal_setting(&native));
-        let (dir, was_denied) = self
-            .sync_projection(project, project_root, &plan, should_notify)
-            .ok()?;
-        if was_denied {
-            self.shell_permission_hint_shown = true;
-            return None;
+        let state = self.sync_projection(project, project_root, &plan, should_notify, false);
+        self.sync_states.insert(key.clone(), state.clone());
+        match &state {
+            SyncState::Synced(dir) => {
+                self.synced_fingerprints.insert(key, fp);
+                if should_sync_terminal_setting(&native) && !paths_equal(dir, project_root) {
+                    sync_container_terminal_setting(project, dir);
+                } else if !should_sync_terminal_setting(&native) {
+                    maybe_clear_managed_terminal_setting(project, &settings.isolated_dir);
+                }
+            }
+            SyncState::CapabilityDenied(_) => {
+                self.shell_permission_hint_shown = true;
+            }
+            SyncState::WaitingForTrust | SyncState::Failed(_) => {}
         }
-        let dir = dir?;
-        self.synced_fingerprints.insert(key, fp);
-        if should_sync_terminal_setting(&native) && !paths_equal(&dir, project_root) {
-            sync_container_terminal_setting(project, &dir);
-        } else if !should_sync_terminal_setting(&native) {
-            maybe_clear_managed_terminal_setting(project, &settings.isolated_dir);
-        }
-        Some(dir)
+        Some(state)
     }
 
     fn cmd_open_terminal(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
@@ -729,17 +828,21 @@ impl WorkspacePlugin {
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
 
         let target_dir = match self.compute_projection(&resolved, &project_root, &native, &settings) {
-            Some(plan) => match self.sync_projection(&project, &project_root, &plan, true)? {
-                (Some(dir), _) => {
-                    self.synced_fingerprints
-                        .insert(path_key(&project_root), fingerprint(&plan));
-                    if should_sync_terminal_setting(&native) && !paths_equal(&dir, &project_root) {
-                        sync_container_terminal_setting(&project, &dir);
+            Some(plan) => {
+                let state = self.sync_projection(&project, &project_root, &plan, true, true);
+                let key = path_key(&project_root);
+                self.sync_states.insert(key.clone(), state.clone());
+                match state {
+                    SyncState::Synced(dir) => {
+                        self.synced_fingerprints.insert(key, fingerprint(&plan));
+                        if should_sync_terminal_setting(&native) && !paths_equal(&dir, &project_root) {
+                            sync_container_terminal_setting(&project, &dir);
+                        }
+                        dir
                     }
-                    dir
+                    _ => resolved.root.clone(),
                 }
-                (None, _) => resolved.root.clone(),
-            },
+            }
             None => resolved.root.clone(),
         };
 
@@ -819,9 +922,13 @@ impl WorkspacePlugin {
 
         let is_win = is_windows_create(&project_root, &target_dir, &links);
         let run_result = if is_win {
+            // Extend OpenIDEA's default 5s command timeout to the 60s background budget
+            // so cold-starting Windows PowerShell 5.1 under AV/Defender never times out.
+            let _task = host::begin_task("Workspace: Creating isolated workspace", false);
             let (ps_args, ps_stdin) = create_workspace_powershell_command(&target_dir, &ws_json, &links);
             match project.run_process("powershell", &ps_args, Some(&ps_stdin)) {
                 Ok(out) => Ok(out),
+                Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
                 Err(Error::Denied(cap)) => {
                     let sh_args = create_workspace_command_args(&target_dir, &links);
                     match project.run_process("sh", &sh_args, Some(&ws_json)) {
@@ -857,10 +964,17 @@ impl WorkspacePlugin {
                 };
                 return Err(Error::Failed(format!("failed to create workspace: {msg}")));
             }
-            Err(Error::Denied(_)) => {
-                let cap = if is_win { "process:powershell" } else { "process:sh" };
+            Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => {
                 host::notify(
                     NotificationLevel::Warning,
+                    "Workspace: Project Trust Required",
+                    "Trust the current project in OpenIDEA before creating an isolated workspace.",
+                );
+                return Ok(None);
+            }
+            Err(Error::Denied(_)) => {
+                let cap = if is_win { "process:powershell" } else { "process:sh" };
+                notify_permission_required(
                     "Workspace: Permission Required",
                     &format!("Grant `{cap}` in Settings › Plugins › Workspace to create isolated workspaces."),
                 );
@@ -896,14 +1010,18 @@ impl WorkspacePlugin {
             return Ok(None);
         };
 
-        let (Some(dir), _) = self.sync_projection(&project, &project_root, &plan, true)? else {
+        let state = self.sync_projection(&project, &project_root, &plan, true, true);
+        let key = path_key(&project_root);
+        self.sync_states.insert(key.clone(), state.clone());
+        let SyncState::Synced(dir) = state else {
+            host::refresh_view(VIEW_ID);
             return Ok(None);
         };
-        self.synced_fingerprints
-            .insert(path_key(&project_root), fingerprint(&plan));
+        self.synced_fingerprints.insert(key, fingerprint(&plan));
         if should_sync_terminal_setting(&native) && !paths_equal(&dir, &project_root) {
             sync_container_terminal_setting(&project, &dir);
         }
+        host::refresh_view(VIEW_ID);
         host::notify(
             NotificationLevel::Info,
             "Workspace",
@@ -957,24 +1075,28 @@ impl WorkspacePlugin {
 
     /// Runs the platform projection script (PowerShell junctions on Windows with Git Bash `sh`
     /// fallback; POSIX `sh` symlinks on macOS/Linux).
-    /// Returns `(Some(resolved_dir), false)` on success, `(None, true)` when capability-denied,
-    /// or `(None, false)` when sync failed and callers should fall back to the physical root.
     fn sync_projection(
         &self,
         project: &Project,
         project_root: &str,
         plan: &ProjectionPlan,
         notify_if_denied: bool,
-    ) -> Result<(Option<String>, bool), Error> {
+        notify_if_untrusted: bool,
+    ) -> SyncState {
         let is_win = is_windows_host(project_root, plan);
         let run_result = if is_win {
+            // Extend OpenIDEA's default 5s timeout to the 60s background budget so cold-starting
+            // Windows PowerShell 5.1 under Defender/antivirus does not get killed mid-sync.
+            let _task = host::begin_task("Workspace: Syncing links", false);
             let (ps_args, ps_stdin) = sync_powershell_command(plan);
             match project.run_process("powershell", &ps_args, Some(&ps_stdin)) {
                 Ok(out) => Ok(out),
+                Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
                 Err(Error::Denied(cap)) => {
                     let sh_args = sync_command_args(plan);
                     match project.run_process("sh", &sh_args, None) {
                         Ok(out) => Ok(out),
+                        Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
                         Err(_) => Err(Error::Denied(cap)),
                     }
                 }
@@ -997,7 +1119,7 @@ impl WorkspacePlugin {
                 } else {
                     normalize_path(printed).to_owned()
                 };
-                Ok((Some(resolved_dir), false))
+                SyncState::Synced(resolved_dir)
             }
             Ok(out) => {
                 let msg = if !out.stderr.trim().is_empty() {
@@ -1012,31 +1134,41 @@ impl WorkspacePlugin {
                         &format!("Could not sync isolated workspace links ({msg}); using physical root."),
                     );
                 }
-                Ok((None, false))
+                SyncState::Failed(msg)
+            }
+            Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => {
+                if notify_if_untrusted {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Workspace: Project Trust Required",
+                        "Trust this project in OpenIDEA so Workspace can sync isolated project links.",
+                    );
+                }
+                SyncState::WaitingForTrust
             }
             Err(Error::Denied(_)) => {
+                let cap = if is_win { "process:powershell" } else { "process:sh" };
+                let link_kind = if is_win { "directory junction" } else { "symlink" };
                 if notify_if_denied {
-                    let cap = if is_win { "process:powershell" } else { "process:sh" };
-                    let link_kind = if is_win { "directory junction" } else { "symlink" };
-                    host::notify(
-                        NotificationLevel::Warning,
+                    notify_permission_required(
                         "Workspace: Permission Required for Isolation",
                         &format!(
                             "Grant `{cap}` in Settings › Plugins › Workspace to open terminals in an isolated {link_kind} directory containing only this workspace's projects."
                         ),
                     );
                 }
-                Ok((None, true))
+                SyncState::CapabilityDenied(cap.to_owned())
             }
             Err(e) => {
+                let msg = e.to_string();
                 if notify_if_denied {
                     host::notify(
                         NotificationLevel::Warning,
                         "Workspace: Link Sync Failed",
-                        &format!("Could not run workspace link sync ({e}); using physical root."),
+                        &format!("Could not run workspace link sync ({msg}); using physical root."),
                     );
                 }
-                Ok((None, false))
+                SyncState::Failed(msg)
             }
         }
     }
@@ -1561,18 +1693,30 @@ impl WorkspacePlugin {
             None => format!("{} (direct physical root)", resolved.root),
         };
 
+        let sync_status_str = match self.sync_states.get(&path_key(&project_root)) {
+            Some(SyncState::Synced(dir)) => format!("synced ({dir})"),
+            Some(SyncState::WaitingForTrust) => "waiting for Project Trust".to_owned(),
+            Some(SyncState::CapabilityDenied(cap)) => {
+                format!("permission required: grant optional `{cap}` in Settings › Plugins › Workspace")
+            }
+            Some(SyncState::Failed(err)) => format!("failed ({err})"),
+            None => "not synced yet (run Workspace: Sync Isolated Workspace Links)".to_owned(),
+        };
+
         let mut out = format!(
             "=== Workspace Info ===\n\
              Workspace root : {}\n\
              Resolution     : {} (marker: {})\n\
              Native mode    : {}\n\
              Terminal dir   : {}\n\
+             Link sync      : {}\n\
              Active project : {}\n\n",
             resolved.root,
             resolved.source.label(),
             settings.marker,
             mode_str,
             projection_info,
+            sync_status_str,
             project_root
         );
 
@@ -2526,5 +2670,166 @@ mod tests {
         assert!(payload["workspace_json"].as_str().unwrap().contains("\"name\": \"taurus\""));
         assert_eq!(payload["links"][0]["name"], "app-a");
         assert_eq!(payload["links"][1]["name"], "app-b");
+    }
+
+    #[test]
+    fn settings_changed_wakes_new_windows_workspace_and_is_idempotent() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "process:powershell",
+            "storage",
+        ]);
+        host.set_project_root(Some(r"D:\workspace"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"my-ws","projects":["D:/projects/api","D:/my-wiki"]}"#,
+        );
+        host.on_process("powershell", |_args, stdin| {
+            let payload: serde_json::Value = serde_json::from_str(stdin.unwrap()).unwrap();
+            assert_eq!(payload["ws_root"], r"D:\workspace");
+            assert_eq!(payload["iso_dir"], "~/.openidea/workspaces/my-ws");
+            assert_eq!(payload["links"][0]["name"], "api");
+            assert_eq!(payload["links"][1]["name"], "my-wiki");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Users\\alice\\.openidea\\workspaces\\my-ws\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        // OpenIDEA posts `settings-changed` when a new workspace window opens or becomes trusted.
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".into(),
+                data: "[]".into(),
+            }],
+            &host.invocation(),
+        );
+        assert_eq!(host.process_runs().len(), 1);
+        let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        assert_eq!(
+            read_terminal_start_directory(&settings).as_deref(),
+            Some(r"C:\Users\alice\.openidea\workspaces\my-ws")
+        );
+
+        // Repeated `settings-changed` is an O(1) no-op (no loop, no redundant powershell run).
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".into(),
+                data: "[]".into(),
+            }],
+            &host.invocation(),
+        );
+        assert_eq!(host.process_runs().len(), 1);
+
+        // Show Info reports the synced link state.
+        let info = plugin
+            .run_command("show-info", &host.invocation(), None)
+            .unwrap()
+            .unwrap();
+        assert!(info.contains(r"Link sync      : synced (C:\Users\alice\.openidea\workspaces\my-ws)"));
+    }
+
+    #[test]
+    fn untrusted_project_stays_quiet_and_syncs_automatically_after_trust() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "process:powershell",
+            "process:sh",
+            "storage",
+        ]);
+        host.set_project_root(Some(r"D:\workspace"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"my-ws","projects":["D:/projects/api","D:/my-wiki"]}"#,
+        );
+
+        let trusted = Rc::new(RefCell::new(false));
+        let trusted_ref = Rc::clone(&trusted);
+        let sh_called = Rc::new(RefCell::new(false));
+        let sh_ref = Rc::clone(&sh_called);
+        host.on_process("powershell", move |_args, _stdin| {
+            if !*trusted_ref.borrow() {
+                return Err(Error::Denied("project is not trusted for process execution".into()));
+            }
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Users\\alice\\.openidea\\workspaces\\my-ws\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+        host.on_process("sh", move |_args, _stdin| {
+            *sh_ref.borrow_mut() = true;
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".into(),
+                data: "[]".into(),
+            }],
+            &host.invocation(),
+        );
+
+        // Must NOT warn about `process:powershell`, must NOT fall back to `sh`, and must NOT poison hint flag.
+        assert!(host.notifications().is_empty());
+        assert!(!*sh_called.borrow());
+        assert!(!plugin.shell_permission_hint_shown);
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        assert!(view.status.as_deref().unwrap_or("").contains("trust this project"));
+
+        // Now user clicks Trust Project -> follow-up timer / settings-changed syncs immediately.
+        *trusted.borrow_mut() = true;
+        plugin.handle_events(&[Event::Timer(TRUST_RETRY_TIMER_ID.into())], &host.invocation());
+        let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        assert_eq!(
+            read_terminal_start_directory(&settings).as_deref(),
+            Some(r"C:\Users\alice\.openidea\workspaces\my-ws")
+        );
+    }
+
+    #[test]
+    fn project_closed_invalidates_cache_and_open_permissions_succeeds() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "events",
+            "process:powershell",
+            "storage",
+        ]);
+        host.set_project_root(Some(r"D:\workspace"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"my-ws","projects":["D:/projects/api"]}"#,
+        );
+        host.on_process("powershell", |_args, _stdin| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Users\\alice\\.openidea\\workspaces\\my-ws\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin.handle_events(&[Event::FileOpened(r"D:\projects\api\README.md".into())], &host.invocation());
+        assert_eq!(host.process_runs().len(), 1);
+
+        // Same-window project switch closes old root and fires follow-up timer.
+        plugin.handle_events(&[Event::ProjectClosed(r"D:\workspace".into())], &host.invocation());
+        plugin.handle_events(&[Event::Timer(SYNC_TIMER_ID.into())], &host.invocation());
+        assert_eq!(host.process_runs().len(), 2);
+
+        // Open Permissions action command executes cleanly.
+        plugin.run_command("open-permissions", &host.invocation(), None).unwrap();
     }
 }

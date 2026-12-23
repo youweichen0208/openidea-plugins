@@ -14,6 +14,9 @@ wasm = "dist/plugin.wasm"
 activation = [
   "on-startup-finished",
   "on-event:files-changed",
+  "on-event:settings-changed",
+  "on-event:project-closed",
+  "on-event:file-opened",
   "on-event:project-tree-expanded",
   "on-event:editor-focused",
   "on-event:vcs-changed",
@@ -191,6 +194,12 @@ title = "Remove from Workspace"
 icon = "trash"
 category = "Workspace"
 when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "open-permissions"
+title = "Open Workspace Permissions"
+category = "Workspace"
 hidden = true
 
 [[contributes.keymaps]]
