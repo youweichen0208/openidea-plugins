@@ -1,12 +1,12 @@
 id = "youweichen.workspace"
 name = "Workspace"
-version = "0.1.3"
+version = "0.2.0"
 description = "Manage isolated multi-project workspaces, refresh Git status, and pull the latest changes across their projects."
 authors = ["Youwei Chen"]
 homepage = "https://github.com/youweichen0208/openidea-workspace-plugin"
 license = "MIT"
 description-file = "README.md"
-change-notes = "Simplify Workspace to workspace/project management, Git status refresh, and fast-forward pulls."
+change-notes = "0.2.0 — Redesign Workspace as a managed workspace/project manager with focused Git toolbar actions, context-specific right-click menus, empty workspace creation without switching windows, managed-only multi-workspace listing, automatic collapsing for large workspaces, and guarded deletion that preserves original projects."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.22"
