@@ -13,6 +13,7 @@ pub struct WorkspaceRow {
     pub detail: String,
     pub expanded: bool,
     pub selected: bool,
+    pub current: bool,
     pub editable: bool,
     pub projects: Vec<ProjectRow>,
 }
@@ -39,7 +40,7 @@ pub fn render(workspaces: &[WorkspaceRow]) -> String {
         } else {
             "workspace-row"
         };
-        let current = if workspace.selected {
+        let current = if workspace.current {
             "<span class=\"current\">Current</span>"
         } else {
             ""
@@ -51,7 +52,7 @@ pub fn render(workspaces: &[WorkspaceRow]) -> String {
             escape(&workspace.key),
             editable,
             workspace.expanded,
-            workspace.selected,
+            workspace.current,
             chevron,
             folder_icon(),
             escape(&workspace.name),
@@ -164,6 +165,7 @@ mod tests {
             detail: "1 project".into(),
             expanded: true,
             selected: true,
+            current: true,
             editable: true,
             projects: vec![ProjectRow {
                 key: "managed:[\"/ws\"]".into(),

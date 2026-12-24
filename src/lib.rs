@@ -273,6 +273,34 @@ fn absolute_workspace_base_with_home(path: &str, home: Option<&str>) -> String {
     }
 }
 
+/// Matches `~/relative/path` against an absolute path with the same trailing segments.
+/// WASI plugins have no environment variables, so this remains necessary until the host-home
+/// probe completes and is also a fallback when that probe is unavailable.
+fn home_relative_matches_absolute(path: &str, absolute: &str) -> bool {
+    let path = normalize_path(path);
+    let relative = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+        .filter(|relative| !relative.is_empty());
+    let Some(relative) = relative else {
+        return false;
+    };
+    let absolute = normalize_path(absolute);
+    if absolute.starts_with('~') {
+        return false;
+    }
+    let windows = root::is_windows_path(absolute);
+    let absolute_key = path_key(absolute).replace('\\', "/");
+    let relative_key = if windows {
+        relative.replace('\\', "/").to_lowercase()
+    } else {
+        relative.replace('\\', "/")
+    };
+    absolute_key
+        .strip_suffix(&relative_key)
+        .is_some_and(|prefix| prefix.ends_with('/'))
+}
+
 fn is_untrusted_project_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("not trusted") || lower.contains("restricted mode")
@@ -399,12 +427,12 @@ impl Plugin for WorkspacePlugin {
                         && self
                             .selected_workspace
                             .as_deref()
-                            .is_some_and(|root| paths_equal(root, &project_root))
+                            .is_some_and(|root| self.same_host_path(root, &project_root))
                     {
                         self.workspace_choices(&project_root, &native, &settings)
                             .unwrap_or_default()
                             .into_iter()
-                            .find(|choice| paths_equal(&choice.root, &project_root))
+                            .find(|choice| self.same_host_path(&choice.root, &project_root))
                     } else {
                         None
                     };
@@ -518,7 +546,11 @@ impl Views for WorkspacePlugin {
             .unwrap_or_default();
         choices.sort_by_key(|choice| choice.name.to_lowercase());
         let selected_choice = self.reconcile_workspace_selection(&project_root, &native, &choices);
-        if let Some(choice) = selected_choice.as_ref() {
+        if native.is_container()
+            && let Some(choice) = selected_choice
+                .as_ref()
+                .filter(|choice| self.same_host_path(&choice.root, &project_root))
+        {
             let _ = self.sync_selected_workspace_terminal(
                 &project,
                 &project_root,
@@ -583,12 +615,14 @@ impl Views for WorkspacePlugin {
             } else {
                 Vec::new()
             };
+            let current = native.is_container() && self.same_host_path(&choice.root, &project_root);
             rows.push(workspace_html::WorkspaceRow {
                 key: root_key,
                 name: choice.name,
                 detail: root_detail,
                 expanded: root_expanded,
                 selected,
+                current,
                 editable: true,
                 projects,
             });
@@ -741,7 +775,7 @@ impl WorkspacePlugin {
             .unwrap_or_default();
         let Some(choice) = choices
             .iter()
-            .find(|choice| paths_equal(&choice.root, root))
+            .find(|choice| self.same_host_path(&choice.root, root))
             .cloned()
         else {
             return Ok(());
@@ -768,7 +802,7 @@ impl WorkspacePlugin {
             .unwrap_or_default();
         let Some(choice) = choices
             .iter()
-            .find(|choice| paths_equal(&choice.root, root))
+            .find(|choice| self.same_host_path(&choice.root, root))
             .cloned()
         else {
             return Ok(());
@@ -812,7 +846,7 @@ impl WorkspacePlugin {
         let selected = if native.is_container() {
             choices
                 .iter()
-                .find(|choice| paths_equal(&choice.root, project_root))
+                .find(|choice| self.same_host_path(&choice.root, project_root))
                 .cloned()
         } else {
             None
@@ -823,7 +857,7 @@ impl WorkspacePlugin {
                 .and_then(|root| {
                     choices
                         .iter()
-                        .find(|choice| paths_equal(&choice.root, root))
+                        .find(|choice| self.same_host_path(&choice.root, root))
                 })
                 .cloned()
         })
@@ -874,13 +908,10 @@ impl WorkspacePlugin {
         }
 
         if let NativeMode::Container { name, members } = native {
-            let root = match self.host_home.as_deref() {
-                Some(home) => expand_home(project_root, home),
-                None => normalize_path(project_root).to_owned(),
-            };
+            let root = absolute_workspace_base_with_home(project_root, self.host_home.as_deref());
             if !choices
                 .iter()
-                .any(|choice| paths_equal(&choice.root, &root))
+                .any(|choice| self.same_host_path(&choice.root, &root))
             {
                 choices.push(WorkspaceChoice {
                     root: root.clone(),
@@ -931,7 +962,7 @@ impl WorkspacePlugin {
         };
         Ok(choices
             .iter()
-            .find(|choice| paths_equal(&choice.root, &selected))
+            .find(|choice| self.same_host_path(&choice.root, &selected))
             .cloned())
     }
 
@@ -942,12 +973,43 @@ impl WorkspacePlugin {
         choice: &WorkspaceChoice,
         members: Vec<String>,
     ) -> Result<bool, Error> {
-        let workspace_json = serde_json::to_string_pretty(&serde_json::json!({
-            "version": 1,
-            "name": choice.name,
-            "projects": members,
-        }))
-        .map_err(|error| Error::Failed(error.to_string()))?;
+        let native = read_native_mode(project, project_root);
+        let active_container =
+            native.is_container() && self.same_host_path(&choice.root, project_root);
+        if active_container {
+            for path in &members {
+                if choice.members.iter().any(|member| paths_equal(member, path)) {
+                    continue;
+                }
+                if !self.attach_folder_to_project_view(path)? {
+                    return Ok(false);
+                }
+            }
+            for path in &choice.members {
+                if members.iter().any(|member| paths_equal(member, path)) {
+                    continue;
+                }
+                if !self.execute_ide_action(
+                    "workspace.removeProject",
+                    Some(path),
+                    "remove projects from the Project panel",
+                )? {
+                    return Ok(false);
+                }
+            }
+        }
+        let workspace_json = if active_container {
+            None
+        } else {
+            Some(
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "version": 1,
+                    "name": choice.name,
+                    "projects": members,
+                }))
+                .map_err(|error| Error::Failed(error.to_string()))?,
+            )
+        };
         for added in state::get_added_projects(&choice.root) {
             if !members.iter().any(|member| paths_equal(member, &added)) {
                 state::remove_added_project(&choice.root, &added);
@@ -957,7 +1019,7 @@ impl WorkspacePlugin {
             container_root: None,
             dir: choice.root.clone(),
             links: assign_link_names(&members),
-            workspace_json: Some(workspace_json),
+            workspace_json,
         };
         let state = self.sync_projection(project, project_root, &plan, true, true);
         if !matches!(state, SyncState::Synced(_)) {
@@ -1042,7 +1104,7 @@ impl WorkspacePlugin {
                 let root = key.strip_prefix("root:").unwrap_or(key);
                 choices
                     .iter()
-                    .find(|choice| paths_equal(&choice.root, root))
+                    .find(|choice| self.same_host_path(&choice.root, root))
                     .cloned()
             }
             None => self.pick_workspace("Add Project to Workspace", &choices)?,
@@ -1145,7 +1207,7 @@ impl WorkspacePlugin {
         let choices = self.workspace_choices(&project_root, &native, &settings)?;
         let Some(choice) = choices
             .into_iter()
-            .find(|choice| paths_equal(&choice.root, &workspace_root))
+            .find(|choice| self.same_host_path(&choice.root, &workspace_root))
         else {
             return Ok(None);
         };
@@ -1192,7 +1254,7 @@ impl WorkspacePlugin {
                 let root = key.strip_prefix("root:").unwrap_or(key);
                 choices
                     .iter()
-                    .find(|choice| paths_equal(&choice.root, root))
+                    .find(|choice| self.same_host_path(&choice.root, root))
                     .cloned()
             }
             None => self.pick_workspace("Delete Workspace", &choices)?,
@@ -1300,6 +1362,22 @@ impl WorkspacePlugin {
     fn active_project(&self, ctx: &Invocation) -> Result<(Project, String), Error> {
         self.try_active_project(ctx)?
             .ok_or_else(|| Error::Failed("no project is open in this window".into()))
+    }
+
+    fn same_host_path(&self, a: &str, b: &str) -> bool {
+        if paths_equal(a, b) {
+            return true;
+        }
+        if let Some(home) = self.host_home.as_deref() {
+            return paths_equal(&expand_home(a, home), &expand_home(b, home));
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return paths_equal(&expand_home(a, &home), &expand_home(b, &home));
+        }
+        if root::is_windows_path(a) || root::is_windows_path(b) {
+            return false;
+        }
+        home_relative_matches_absolute(a, b) || home_relative_matches_absolute(b, a)
     }
 
     fn resolve_workspace(
@@ -1687,7 +1765,8 @@ impl WorkspacePlugin {
         active_state: Option<&SyncState>,
     ) -> String {
         let key = path_key(&choice.root);
-        let is_active_container = native.is_container() && paths_equal(&choice.root, project_root);
+        let is_active_container =
+            native.is_container() && self.same_host_path(&choice.root, project_root);
         let target = if is_active_container
             && !force
             && let Some(state) = active_state
@@ -1764,7 +1843,7 @@ impl WorkspacePlugin {
         let selected = if let Some(root) = selected_root {
             let Some(choice) = choices
                 .iter()
-                .find(|choice| paths_equal(&choice.root, root))
+                .find(|choice| self.same_host_path(&choice.root, root))
                 .cloned()
             else {
                 return Ok(None);
@@ -2634,11 +2713,40 @@ impl WorkspacePlugin {
         Ok(None)
     }
 
+    /// Uses the same managed workspace selection as the sidebar for project-wide commands.
+    /// Marker and parent-directory discovery remain the fallback when no managed workspace exists.
+    fn command_workspace(
+        &mut self,
+        project_root: &str,
+        native: &NativeMode,
+        settings: &Settings,
+    ) -> (Resolved, NativeMode) {
+        let choices = self
+            .workspace_choices(project_root, native, settings)
+            .unwrap_or_default();
+        if let Some(choice) = self.reconcile_workspace_selection(project_root, native, &choices) {
+            return (
+                Resolved {
+                    root: choice.root,
+                    source: Source::NativeContainer,
+                },
+                NativeMode::Container {
+                    name: choice.name,
+                    members: choice.members,
+                },
+            );
+        }
+        (
+            self.resolve_workspace(project_root, native, settings),
+            native.clone(),
+        )
+    }
+
     fn cmd_git_status(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
-        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        let (resolved, native) = self.command_workspace(&project_root, &native, &settings);
 
         let (entries, fs_denied) =
             self.load_workspace_projects(&resolved, &project_root, &native, &settings);
@@ -2755,11 +2863,11 @@ impl WorkspacePlugin {
         Ok(Some(report))
     }
 
-    fn cmd_git_pull(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+    fn cmd_git_pull(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
-        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        let (resolved, native) = self.command_workspace(&project_root, &native, &settings);
 
         let (entries, fs_denied) =
             self.load_workspace_projects(&resolved, &project_root, &native, &settings);
@@ -3103,8 +3211,8 @@ mod tests {
         assert!(html.contains(">app-a</span>"));
         assert!(html.contains(">app-b</span>"));
         assert_eq!(html.matches("class=\"workspace-row selected\"").count(), 1);
-        assert_eq!(html.matches("aria-current=\"true\"").count(), 1);
-        assert_eq!(html.matches(">Current</span>").count(), 1);
+        assert_eq!(html.matches("aria-current=\"true\"").count(), 0);
+        assert_eq!(html.matches(">Current</span>").count(), 0);
         assert!(!html.contains(">In Project</span>"));
 
         // Collapsing root hides children and marks root expanded = false; expanding restores them.
@@ -3171,7 +3279,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_workspace_render_defaults_to_first_sorted_choice() {
+    fn selected_workspace_render_does_not_mark_unopened_workspace_current() {
         let host = setup_managed_workspace_host();
         host.add_external_file(
             "/Users/alice/workspaces/team-two/.openidea/workspace.json",
@@ -3187,8 +3295,8 @@ mod tests {
             Some("/Users/alice/workspaces/team")
         );
         assert_eq!(html.matches("class=\"workspace-row selected\"").count(), 1);
-        assert_eq!(html.matches("aria-current=\"true\"").count(), 1);
-        assert_eq!(html.matches(">Current</span>").count(), 1);
+        assert_eq!(html.matches("aria-current=\"true\"").count(), 0);
+        assert_eq!(html.matches(">Current</span>").count(), 0);
         assert!(html.contains(
             "class=\"workspace-row selected\" data-key=\"root:/Users/alice/workspaces/team\""
         ));
@@ -3247,6 +3355,85 @@ mod tests {
     }
 
     #[test]
+    fn home_relative_path_matches_absolute_suffix_without_environment_home() {
+        assert!(home_relative_matches_absolute(
+            "~/.openidea/workspaces/plugins",
+            "/host/without/env/.openidea/workspaces/plugins"
+        ));
+        assert!(home_relative_matches_absolute(
+            r"~\.openidea\workspaces\plugins",
+            "/host/without/env/.openidea/workspaces/plugins"
+        ));
+        assert!(!home_relative_matches_absolute(
+            "~/.openidea/workspaces/plugins",
+            "/host/without/env/other/plugins"
+        ));
+        assert!(!home_relative_matches_absolute("~", "/host/without/env"));
+    }
+
+    #[test]
+    fn windows_workspace_paths_use_resolved_home_and_preserve_drive_identity() {
+        let mut plugin = WorkspacePlugin::default();
+        plugin.host_home = Some(r"C:\Users\Alice".into());
+
+        assert!(plugin.same_host_path(
+            r"~\.openidea\workspaces\Team",
+            r"c:\users\alice\.openidea\workspaces\team"
+        ));
+        assert!(plugin.same_host_path(
+            "~/.openidea/workspaces/Team",
+            r"C:\Users\Alice\.openidea\workspaces\team"
+        ));
+        assert!(!plugin.same_host_path(
+            r"~\.openidea\workspaces\Team",
+            r"D:\Users\Alice\.openidea\workspaces\team"
+        ));
+    }
+
+    #[test]
+    fn tilde_current_workspace_deduplicates_before_host_home_sync() {
+        let env_home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap();
+        let env_read = format!("fs.read:{env_home}");
+        let host = setup_managed_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "fs.read:/Users/alice",
+            &env_read,
+            "process:sh",
+            "storage",
+        ]);
+        host.set_setting("isolatedWorkspaceDir", r#""~/.openidea/workspaces""#);
+        host.set_project_root(Some("~/.openidea/workspaces/plugins"));
+        let manifest = r#"{"version":1,"name":"plugins","projects":[]}"#;
+        host.add_file(WORKSPACE_FILE, manifest);
+        host.add_external_file(
+            &format!("{env_home}/.openidea/workspaces/plugins/.openidea/workspace.json"),
+            manifest,
+        );
+        let process_home = env_home.clone();
+        host.on_process("sh", move |_, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{process_home}/.openidea/workspaces/plugins\n"),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let html = view_html(&view);
+
+        assert_eq!(html.matches(">plugins</span>").count(), 1);
+        assert_eq!(html.matches(">Current</span>").count(), 1);
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some(format!("{env_home}/.openidea/workspaces/plugins").as_str())
+        );
+    }
+
+    #[test]
     fn selected_workspace_render_prefers_active_container() {
         let host = setup_managed_workspace_host();
         host.set_project_root(Some("/Users/alice/workspaces/team-two"));
@@ -3286,29 +3473,28 @@ mod tests {
     }
 
     #[test]
-    fn selected_workspace_render_caches_projection_by_choice() {
+    fn noncurrent_workspace_render_does_not_sync_or_write_terminal_setting() {
         let host = setup_managed_workspace_host();
-        let process_args: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
-        let process_ref = Rc::clone(&process_args);
-        host.on_process("sh", move |args, _| {
-            process_ref.borrow_mut().push(args.to_vec());
+        host.add_file(
+            SETTINGS_FILE,
+            "[terminal]\nstartDirectory = \"/Users/alice/projects/app-a\"\n",
+        );
+        let process_count = Rc::new(RefCell::new(0));
+        let process_ref = Rc::clone(&process_count);
+        host.on_process("sh", move |_, _| {
+            *process_ref.borrow_mut() += 1;
             Ok(ProcessOutput {
                 status: Some(0),
-                stdout: format!("{}\n", args[4]),
+                stdout: "/Users/alice/workspaces/team\n".into(),
                 stderr: String::new(),
             })
         });
         let mut plugin = WorkspacePlugin::default();
 
         plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
 
-        assert_eq!(process_args.borrow().len(), 1);
-        assert_eq!(process_args.borrow()[0][3], "");
-        assert_eq!(process_args.borrow()[0][4], "/Users/alice/workspaces/team");
-        assert_eq!(
-            &process_args.borrow()[0][5..],
-            &["app-a".to_owned(), "/Users/alice/projects/app-a".to_owned(),]
-        );
+        assert_eq!(*process_count.borrow(), 0);
         let settings = host
             .invocation()
             .project()
@@ -3317,27 +3503,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_terminal_start_directory(&settings).as_deref(),
-            Some("/Users/alice/workspaces/team")
-        );
-
-        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
-        assert_eq!(process_args.borrow().len(), 1);
-
-        host.add_external_file(
-            "/Users/alice/workspaces/team/.openidea/workspace.json",
-            r#"{"version":1,"name":"team","projects":["/Users/alice/projects/app-a","/Users/alice/projects/app-b"]}"#,
-        );
-        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
-
-        assert_eq!(process_args.borrow().len(), 2);
-        assert_eq!(
-            &process_args.borrow()[1][5..],
-            &[
-                "app-a".to_owned(),
-                "/Users/alice/projects/app-a".to_owned(),
-                "app-b".to_owned(),
-                "/Users/alice/projects/app-b".to_owned(),
-            ]
+            Some("/Users/alice/projects/app-a")
         );
     }
 
@@ -3951,7 +4117,7 @@ mod tests {
     }
 
     #[test]
-    fn git_status_writes_table_and_updates_tree_details() {
+    fn git_status_uses_sidebar_workspace_and_updates_tree_details() {
         let host = setup_managed_workspace_host();
         host.on_process("git", |args, _| {
             let dir = args.get(1).map(String::as_str).unwrap_or("");
@@ -3977,20 +4143,19 @@ mod tests {
             .get(OUTPUT_CHANNEL)
             .expect("Workspace output channel");
         assert!(text.contains("app-a"));
-        assert!(text.contains("app-b"));
+        assert!(!text.contains("app-b"));
         assert!(text.contains("+1"));
         assert!(text.contains("1 modified"));
-        assert!(text.contains("clean"));
 
         let notifications = host.notifications();
         assert_eq!(notifications.len(), 2);
         assert_eq!(
             notifications[0].body,
-            "Refreshing Git status for 2 repositories under `/Users/alice/projects`…"
+            "Refreshing Git status for 1 repositories under `/Users/alice/workspaces/team`…"
         );
         assert_eq!(
             notifications[1].body,
-            "Git status refreshed: 2 repositories checked, 1 with local changes. See Output › Workspace."
+            "Git status refreshed: 1 repositories checked, 1 with local changes. See Output › Workspace."
         );
         assert!(matches!(notifications[1].level, NotificationLevel::Info));
 
@@ -3999,7 +4164,7 @@ mod tests {
         assert_eq!(tasks[0].reports[0].0, 1);
         assert_eq!(
             tasks[0].reports[0].2.as_deref(),
-            Some("Refreshing Git status: app-a (1/2)")
+            Some("Refreshing Git status: app-a (1/1)")
         );
         assert_eq!(
             tasks[0].reports.last().unwrap().2.as_deref(),
@@ -4093,7 +4258,7 @@ mod tests {
 
     #[test]
     fn git_pull_respects_confirmation_and_runs_ff_only() {
-        let host = setup_workspace_host();
+        let host = setup_managed_workspace_host();
         host.answer_next_prompt(Some(&["ok"]));
         host.on_process("git", |args, _| {
             assert!(args.contains(&"pull".to_owned()));
@@ -4114,23 +4279,23 @@ mod tests {
         let text = output
             .get(OUTPUT_CHANNEL)
             .expect("Workspace output channel");
-        assert!(text.contains("0 updated, 2 up to date, 0 failed"));
+        assert!(text.contains("0 updated, 1 up to date, 0 failed"));
 
         let notifications = host.notifications();
         assert_eq!(notifications.len(), 2);
         assert_eq!(
             notifications[0].body,
-            "Pulling latest changes for 2 repositories under `/Users/alice/projects`…"
+            "Pulling latest changes for 1 repositories under `/Users/alice/workspaces/team`…"
         );
         assert_eq!(
             notifications[1].body,
-            "All 2 repositories are already up to date."
+            "All 1 repositories are already up to date."
         );
         assert!(matches!(notifications[1].level, NotificationLevel::Info));
         assert_eq!(host.tasks()[0].reports[0].0, 1);
         assert_eq!(
             host.tasks()[0].reports[0].2.as_deref(),
-            Some("Pulling latest changes: app-a (1/2)")
+            Some("Pulling latest changes: app-a (1/1)")
         );
         assert_eq!(
             host.tasks()[0].reports.last().unwrap().2.as_deref(),
@@ -4423,6 +4588,10 @@ mod tests {
     #[test]
     fn workspace_toggle_only_changes_expansion() {
         let host = setup_managed_workspace_host();
+        host.add_file(
+            SETTINGS_FILE,
+            "[terminal]\nstartDirectory = \"/Users/alice/workspaces/team\"\n",
+        );
         host.add_external_file(
             "/Users/alice/workspaces/team-two/.openidea/workspace.json",
             r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
@@ -4809,6 +4978,10 @@ mod tests {
     #[test]
     fn selected_workspace_last_manifest_disappearance_clears_managed_setting() {
         let host = setup_managed_workspace_host();
+        host.add_file(
+            SETTINGS_FILE,
+            "[terminal]\nstartDirectory = \"/Users/alice/workspaces/team\"\n",
+        );
         host.on_process("sh", |args, _| {
             Ok(ProcessOutput {
                 status: Some(0),
@@ -4977,6 +5150,10 @@ mod tests {
                 stderr: String::new(),
             })
         });
+        host.on_command("project.attachFolder", |arg| {
+            assert_eq!(arg, Some("/Users/alice/projects/app-b"));
+            Ok(None)
+        });
         let mut plugin = WorkspacePlugin::default();
 
         let added = plugin
@@ -5070,6 +5247,102 @@ mod tests {
             *attached.borrow(),
             vec![Some("/Users/alice/projects/app-b".into())]
         );
+    }
+
+    #[test]
+    fn active_managed_workspace_syncs_native_project_before_links() {
+        let host = setup_managed_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/workspaces/team"));
+        host.set_setting("autoAttachAdded", "false");
+        let initial = r#"{"version":1,"name":"team","projects":["/Users/alice/projects/app-a"]}"#;
+        host.add_file(WORKSPACE_FILE, initial);
+        host.add_external_file(
+            "/Users/alice/workspaces/team/.openidea/workspace.json",
+            initial,
+        );
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let writes: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let args_history: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let attach_events = Rc::clone(&events);
+        host.on_command("project.attachFolder", move |arg| {
+            attach_events
+                .borrow_mut()
+                .push(format!("attach:{}", arg.unwrap_or_default()));
+            Ok(None)
+        });
+        let remove_events = Rc::clone(&events);
+        host.on_command("workspace.removeProject", move |arg| {
+            remove_events
+                .borrow_mut()
+                .push(format!("remove:{}", arg.unwrap_or_default()));
+            Ok(None)
+        });
+        let link_events = Rc::clone(&events);
+        let link_writes = Rc::clone(&writes);
+        let link_args = Rc::clone(&args_history);
+        host.on_process("sh", move |args, stdin| {
+            link_events.borrow_mut().push("links".into());
+            link_args.borrow_mut().push(args.to_vec());
+            link_writes
+                .borrow_mut()
+                .push(stdin.unwrap_or_default().to_owned());
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/workspaces/team\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        host.answer_next_prompt(Some(&["/Users/alice/projects/app-b"]));
+        let added = plugin
+            .run_command(
+                "add-managed-project",
+                &host.invocation(),
+                Some("root:/Users/alice/workspaces/team"),
+            )
+            .unwrap();
+        assert_eq!(added.as_deref(), Some("/Users/alice/projects/app-b"));
+        assert_eq!(&*events.borrow(), &["attach:/Users/alice/projects/app-b", "links"]);
+        assert!(writes.borrow()[0].is_empty());
+        assert!(args_history.borrow()[0].contains(&"/Users/alice/projects/app-b".into()));
+
+        let two_members = r#"{"version":1,"name":"team","projects":["/Users/alice/projects/app-a","/Users/alice/projects/app-b"]}"#;
+        host.add_file(WORKSPACE_FILE, two_members);
+        host.add_external_file(
+            "/Users/alice/workspaces/team/.openidea/workspace.json",
+            two_members,
+        );
+        let removed = plugin
+            .run_command(
+                "view-remove-managed-project",
+                &host.invocation(),
+                Some(&workspace_item_key(
+                    "managed",
+                    "/Users/alice/workspaces/team",
+                    "/Users/alice/projects/app-b",
+                )),
+            )
+            .unwrap();
+        assert_eq!(removed.as_deref(), Some("/Users/alice/projects/app-b"));
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                "attach:/Users/alice/projects/app-b",
+                "links",
+                "remove:/Users/alice/projects/app-b",
+                "links",
+            ]
+        );
+        assert!(writes.borrow()[1].is_empty());
+        assert!(!args_history.borrow()[1].contains(&"/Users/alice/projects/app-b".into()));
     }
 
     #[test]
