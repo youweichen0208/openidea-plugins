@@ -3427,10 +3427,11 @@ mod tests {
 
         assert_eq!(html.matches(">plugins</span>").count(), 1);
         assert_eq!(html.matches(">Current</span>").count(), 1);
-        assert_eq!(
-            plugin.selected_workspace.as_deref(),
-            Some(format!("{env_home}/.openidea/workspaces/plugins").as_str())
-        );
+        let selected = plugin.selected_workspace.as_deref().unwrap();
+        assert!(paths_equal(
+            selected,
+            &format!("{env_home}/.openidea/workspaces/plugins")
+        ));
     }
 
     #[test]
