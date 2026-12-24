@@ -235,7 +235,11 @@ pub fn merge_projects(
     out
 }
 
-fn probe_markers(path: &str, project_markers: &[String], fs: &impl DirReader) -> (Vec<String>, bool) {
+fn probe_markers(
+    path: &str,
+    project_markers: &[String],
+    fs: &impl DirReader,
+) -> (Vec<String>, bool) {
     let mut matched = Vec::new();
     let mut is_git = false;
     for marker in project_markers {
@@ -257,7 +261,11 @@ fn sort_projects(projects: &mut [ProjectEntry]) {
         b.is_current
             .cmp(&a.is_current)
             .then_with(|| b.is_mounted.cmp(&a.is_mounted))
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
             .then_with(|| a.name.cmp(&b.name))
     });
 }
@@ -285,15 +293,42 @@ mod tests {
     fn filters_ignores_and_sorts_current_first() {
         let fs = FakeDir {
             entries: vec![
-                DirItem { name: ".git".into(), kind: FileKind::Directory },
-                DirItem { name: ".openidea-workspace".into(), kind: FileKind::File },
-                DirItem { name: "node_modules".into(), kind: FileKind::Directory },
-                DirItem { name: "target".into(), kind: FileKind::Directory },
-                DirItem { name: "notes".into(), kind: FileKind::Directory },
-                DirItem { name: "web-app".into(), kind: FileKind::Directory },
-                DirItem { name: "api-server".into(), kind: FileKind::Directory },
-                DirItem { name: "workspace-plugin".into(), kind: FileKind::Directory },
-                DirItem { name: "README.md".into(), kind: FileKind::File },
+                DirItem {
+                    name: ".git".into(),
+                    kind: FileKind::Directory,
+                },
+                DirItem {
+                    name: ".openidea-workspace".into(),
+                    kind: FileKind::File,
+                },
+                DirItem {
+                    name: "node_modules".into(),
+                    kind: FileKind::Directory,
+                },
+                DirItem {
+                    name: "target".into(),
+                    kind: FileKind::Directory,
+                },
+                DirItem {
+                    name: "notes".into(),
+                    kind: FileKind::Directory,
+                },
+                DirItem {
+                    name: "web-app".into(),
+                    kind: FileKind::Directory,
+                },
+                DirItem {
+                    name: "api-server".into(),
+                    kind: FileKind::Directory,
+                },
+                DirItem {
+                    name: "workspace-plugin".into(),
+                    kind: FileKind::Directory,
+                },
+                DirItem {
+                    name: "README.md".into(),
+                    kind: FileKind::File,
+                },
             ],
             existing: [
                 "/ws/node_modules/package.json",
@@ -308,7 +343,8 @@ mod tests {
         };
 
         let markers = parse_markers(DEFAULT_PROJECT_MARKERS);
-        let found = discover_projects("/ws", Some("/ws/workspace-plugin"), &markers, true, &fs).unwrap();
+        let found =
+            discover_projects("/ws", Some("/ws/workspace-plugin"), &markers, true, &fs).unwrap();
         let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["workspace-plugin", "api-server", "web-app"]);
 
@@ -423,8 +459,14 @@ mod tests {
     fn skips_projected_symlinks_in_container_workspace_root() {
         let fs = FakeDir {
             entries: vec![
-                DirItem { name: "pi-harness".into(), kind: FileKind::Symlink },
-                DirItem { name: "youwei-trading-agent".into(), kind: FileKind::Symlink },
+                DirItem {
+                    name: "pi-harness".into(),
+                    kind: FileKind::Symlink,
+                },
+                DirItem {
+                    name: "youwei-trading-agent".into(),
+                    kind: FileKind::Symlink,
+                },
             ],
             existing: [
                 "/ws/taurusdb/pi-harness/.git",
@@ -440,7 +482,10 @@ mod tests {
 
         let merged = merge_projects(
             discovered,
-            &["/projects/pi-harness".into(), "/projects/youwei-trading-agent".into()],
+            &[
+                "/projects/pi-harness".into(),
+                "/projects/youwei-trading-agent".into(),
+            ],
             &[],
             &[],
             Some("/ws/taurusdb"),

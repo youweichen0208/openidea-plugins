@@ -13,12 +13,7 @@ pub fn status_args(dir: &str) -> Vec<String> {
 
 /// Arguments for `git` to fast-forward pull repository `dir`.
 pub fn pull_args(dir: &str) -> Vec<String> {
-    vec![
-        "-C".into(),
-        dir.into(),
-        "pull".into(),
-        "--ff-only".into(),
-    ]
+    vec!["-C".into(), dir.into(), "pull".into(), "--ff-only".into()]
 }
 
 /// Parsed summary of `git status --porcelain=v1 --branch`.
@@ -92,7 +87,14 @@ pub fn parse_status(stdout: &str) -> RepoStatus {
 
     for line in stdout.lines() {
         if let Some(header) = line.strip_prefix("## ") {
-            parse_branch_header(header, &mut branch, &mut upstream, &mut ahead, &mut behind, &mut gone);
+            parse_branch_header(
+                header,
+                &mut branch,
+                &mut upstream,
+                &mut ahead,
+                &mut behind,
+                &mut gone,
+            );
             continue;
         }
         let bytes = line.as_bytes();
@@ -227,7 +229,10 @@ pub fn format_status_table(root: &str, rows: &[(String, Result<RepoStatus, Strin
             Err(err) => {
                 out.push_str(&format!(
                     "{:<name_w$}  {:<branch_w$}  {:<sync_w$}  error: {}\n",
-                    name, "error", "-", err.trim()
+                    name,
+                    "error",
+                    "-",
+                    err.trim()
                 ));
             }
         }
@@ -260,9 +265,19 @@ impl PullOutcome {
             }
         } else {
             let msg = if !stderr.trim().is_empty() {
-                stderr.trim().lines().next().unwrap_or("pull failed").to_owned()
+                stderr
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("pull failed")
+                    .to_owned()
             } else if !stdout.trim().is_empty() {
-                stdout.trim().lines().next().unwrap_or("pull failed").to_owned()
+                stdout
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("pull failed")
+                    .to_owned()
             } else {
                 format!("exit status {:?}", status)
             };
@@ -363,7 +378,10 @@ mod tests {
             &[
                 ("api".into(), PullOutcome::UpToDate),
                 ("web".into(), PullOutcome::Updated("Fast-forward".into())),
-                ("bad".into(), PullOutcome::Failed("fatal: not possible to fast-forward".into())),
+                (
+                    "bad".into(),
+                    PullOutcome::Failed("fatal: not possible to fast-forward".into()),
+                ),
             ],
         );
         assert!(report.contains("1 updated, 1 up to date, 1 failed"));

@@ -12,26 +12,33 @@ pub mod settings_toml;
 pub mod state;
 mod workspace_html;
 
-use git::{PullOutcome, format_pull_report, format_status_table, parse_status, pull_args, status_args};
+use git::{
+    PullOutcome, format_pull_report, format_status_table, parse_status, pull_args, status_args,
+};
 use native_ws::{NativeMode, WORKSPACE_FILE, parse_workspace_json};
 use openidea_plugin::views::{Body, Button, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Error, Event, FileKind, Invocation, NotificationAction, NotificationLevel, PickItem, Plugin, Project,
-    StatusItem, host, register_plugin,
+    Context, Error, Event, FileKind, Invocation, NotificationAction, NotificationLevel, PickItem,
+    Plugin, Project, StatusItem, host, register_plugin,
 };
 use projection::{
-    DEFAULT_WORKSPACES_BASE, IsolatedMode, ProjectionPlan, assign_link_names, create_workspace_command_args,
-    create_workspace_powershell_command, delete_workspace_command_args, delete_workspace_powershell_command,
-    fingerprint, is_managed_isolated_dir, is_windows_create, is_windows_host, plan_projection, sanitize_slug,
+    DEFAULT_WORKSPACES_BASE, IsolatedMode, ProjectionPlan, assign_link_names,
+    create_workspace_command_args, create_workspace_powershell_command,
+    delete_workspace_command_args, delete_workspace_powershell_command, fingerprint,
+    is_managed_isolated_dir, is_windows_create, is_windows_host, plan_projection, sanitize_slug,
     sync_command_args, sync_powershell_command,
 };
 use projects::{
-    DEFAULT_PROJECT_MARKERS, DirError, DirItem, DirReader, ProjectEntry, discover_projects, merge_projects,
-    parse_markers,
+    DEFAULT_PROJECT_MARKERS, DirError, DirItem, DirReader, ProjectEntry, discover_projects,
+    merge_projects, parse_markers,
 };
-use root::{Probe, Resolved, Source, basename, join_path, normalize_path, path_key, paths_equal, resolve_root};
+use root::{
+    Probe, Resolved, Source, basename, join_path, normalize_path, path_key, paths_equal,
+    resolve_root,
+};
 use settings_toml::{
-    SETTINGS_FILE, read_terminal_start_directory, remove_terminal_start_directory, upsert_terminal_start_directory,
+    SETTINGS_FILE, read_terminal_start_directory, remove_terminal_start_directory,
+    upsert_terminal_start_directory,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -59,6 +66,8 @@ enum SyncState {
 pub struct WorkspacePlugin {
     /// Cached single-line Git status summary per normalized project path (updated by Git Status).
     git_summaries: BTreeMap<String, String>,
+    /// Host home directory resolved once for UI APIs that cannot accept `~/` paths.
+    host_home: Option<String>,
     /// Last synced projection fingerprint per project root so repeated wakeup events are O(1) no-ops.
     synced_fingerprints: BTreeMap<String, String>,
     /// Last link-sync state per project root, surfaced in `Workspace: Show Info` and the sidebar status line.
@@ -69,6 +78,8 @@ pub struct WorkspacePlugin {
     collapsed: BTreeSet<String>,
     /// Workspace roots explicitly expanded by the user when automatic collapsing is active.
     expanded: BTreeSet<String>,
+    /// Root of the workspace selected for Workspace Terminal in this plugin session.
+    selected_workspace: Option<String>,
     /// Whether the latest render used automatic collapsing for all workspace roots.
     auto_collapsed: bool,
     /// Ensures background sync notifies at most once per session when the platform shell capability is not granted.
@@ -111,12 +122,14 @@ impl Settings {
         let project_markers = parse_markers(&raw_markers);
 
         let auto_attach_added = host::setting_bool("autoAttachAdded").unwrap_or(true);
-        let isolated_mode = IsolatedMode::parse(host::setting_string("isolatedTerminalMode").as_deref());
+        let isolated_mode =
+            IsolatedMode::parse(host::setting_string("isolatedTerminalMode").as_deref());
         let isolated_dir = host::setting_string("isolatedWorkspaceDir")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_WORKSPACES_BASE.to_owned());
-        let auto_switch_named_workspace = host::setting_bool("autoSwitchNamedWorkspace").unwrap_or(true);
+        let auto_switch_named_workspace =
+            host::setting_bool("autoSwitchNamedWorkspace").unwrap_or(true);
         let open_in_new_window = host::setting_bool("openInNewWindow").unwrap_or(false);
 
         Self {
@@ -175,7 +188,11 @@ fn parse_item_key(key: &str) -> Option<(&str, &str)> {
 }
 
 fn workspace_item_key(kind: &str, workspace_root: &str, project_path: &str) -> String {
-    format!("{}:{}", kind, serde_json::json!([workspace_root, project_path]))
+    format!(
+        "{}:{}",
+        kind,
+        serde_json::json!([workspace_root, project_path])
+    )
 }
 
 fn parse_managed_item_key(key: &str) -> Option<(String, String)> {
@@ -205,7 +222,9 @@ fn has_container_workspace_at(dir: &str) -> bool {
 fn is_workspace_manifest_path(path: &str) -> bool {
     let norm = path.replace('\\', "/");
     norm.eq_ignore_ascii_case(WORKSPACE_FILE)
-        || norm.to_ascii_lowercase().ends_with("/.openidea/workspace.json")
+        || norm
+            .to_ascii_lowercase()
+            .ends_with("/.openidea/workspace.json")
 }
 
 fn should_sync_terminal_setting(native: &NativeMode) -> bool {
@@ -253,8 +272,11 @@ fn is_missing_path_pin_error(msg: &str) -> bool {
 
 fn container_folder_name_differs(project_root: &str, native: &NativeMode) -> bool {
     match native {
-        NativeMode::Container { name, members } if !members.is_empty() && !name.trim().is_empty() => {
-            sanitize_slug(basename(project_root)).to_lowercase() != sanitize_slug(name).to_lowercase()
+        NativeMode::Container { name, members }
+            if !members.is_empty() && !name.trim().is_empty() =>
+        {
+            sanitize_slug(basename(project_root)).to_lowercase()
+                != sanitize_slug(name).to_lowercase()
         }
         _ => false,
     }
@@ -290,7 +312,10 @@ fn top_level_workspace_indices(items: &[(String, NativeMode)]) -> Vec<usize> {
 }
 
 fn notify_permission_required(title: &str, body: &str) {
-    let actions = [NotificationAction::new("Open Permissions…", "open-permissions")];
+    let actions = [NotificationAction::new(
+        "Open Permissions…",
+        "open-permissions",
+    )];
     if host::notify_with_actions(NotificationLevel::Warning, title, body, &actions).is_err() {
         host::notify(NotificationLevel::Warning, title, body);
     }
@@ -356,6 +381,32 @@ impl Plugin for WorkspacePlugin {
             let (changed, waiting_for_trust) =
                 if let Ok(Some((project, project_root))) = self.try_active_project(ctx) {
                     let state = self.sync_project_workspace(&project, &project_root, false, force);
+                    let settings = Settings::load();
+                    let native = read_native_mode(&project, &project_root);
+                    let selected = if native.is_container()
+                        && self
+                            .selected_workspace
+                            .as_deref()
+                            .is_some_and(|root| paths_equal(root, &project_root))
+                    {
+                        self.workspace_choices(&project_root, &native, &settings)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|choice| paths_equal(&choice.root, &project_root))
+                    } else {
+                        None
+                    };
+                    if let Some(choice) = selected {
+                        let _ = self.sync_selected_workspace_terminal(
+                            &project,
+                            &project_root,
+                            &native,
+                            &settings,
+                            &choice,
+                            false,
+                            state.as_ref(),
+                        );
+                    }
                     self.update_status_bar(&project, &project_root, true);
                     let synced_dir = match &state {
                         Some(SyncState::Synced(dir)) => Some(dir.clone()),
@@ -382,7 +433,12 @@ impl Plugin for WorkspacePlugin {
         }
     }
 
-    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         match id {
             "open-workspace" => self.cmd_open_workspace(),
             "open-permissions" => {
@@ -392,7 +448,7 @@ impl Plugin for WorkspacePlugin {
             "add-managed-project" => self.cmd_add_managed_project(ctx, arg),
             "remove-managed-project" => self.cmd_remove_managed_project(ctx),
             "delete-workspace" => self.cmd_delete_workspace(ctx, arg),
-            "open-terminal" => self.cmd_open_terminal(ctx),
+            "open-terminal" => self.cmd_open_terminal(ctx, None),
             "attach-all" => self.cmd_attach_all(ctx),
             "create-workspace" => self.cmd_create_workspace(ctx),
             "open-native-workspace" => self.cmd_open_native_workspace(ctx),
@@ -421,7 +477,12 @@ impl Plugin for WorkspacePlugin {
 }
 
 impl Views for WorkspacePlugin {
-    fn render(&mut self, view: &str, _viewport: Option<Viewport>, ctx: &Invocation) -> Result<View, Error> {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        ctx: &Invocation,
+    ) -> Result<View, Error> {
         if view != VIEW_ID {
             return Err(Error::NotFound(format!("unknown view {view}")));
         }
@@ -432,36 +493,53 @@ impl Views for WorkspacePlugin {
 
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
+        let mut choices = self
+            .workspace_choices(&project_root, &native, &settings)
+            .unwrap_or_default();
+        choices.sort_by_key(|choice| choice.name.to_lowercase());
+        let selected_choice = self.reconcile_workspace_selection(&project_root, &native, &choices);
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
         // Ensure a newly opened workspace is synced as soon as its sidebar renders (cached O(1) afterwards).
-        let _ = self.sync_project_workspace(&project, &project_root, false, false);
-        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let active_state = self.sync_project_workspace(&project, &project_root, false, false);
+        if let Some(choice) = selected_choice.as_ref() {
+            let _ = self.sync_selected_workspace_terminal(
+                &project,
+                &project_root,
+                &native,
+                &settings,
+                choice,
+                false,
+                active_state.as_ref(),
+            );
+        }
+        let (entries, fs_denied) =
+            self.load_workspace_projects(&resolved, &project_root, &native, &settings);
 
         let root_label = workspace_root_label(&native, &resolved.root);
         self.apply_status_bar(root_label, &resolved.root, entries.len(), true);
 
-        let mut choices = self.workspace_choices(&project_root, &native, &settings).unwrap_or_default();
-        choices.sort_by_key(|choice| choice.name.to_lowercase());
         let workspace_count = choices.len();
-        let total_projects = choices.iter().map(|choice| choice.members.len()).sum::<usize>();
+        let total_projects = choices
+            .iter()
+            .map(|choice| choice.members.len())
+            .sum::<usize>();
         self.auto_collapsed = total_projects > AUTO_COLLAPSE_PROJECT_THRESHOLD;
 
         let mut rows = Vec::new();
         for choice in choices {
-            let project_entries = if paths_equal(&choice.root, &resolved.root) {
-                entries.clone()
-            } else {
-                merge_projects(
-                    Vec::new(),
-                    &choice.members,
-                    &[],
-                    &[],
-                    None,
-                    true,
-                    &settings.project_markers,
-                    &HostFs,
-                )
-            };
+            let selected = selected_choice
+                .as_ref()
+                .is_some_and(|current| paths_equal(&current.root, &choice.root));
+            let project_entries = merge_projects(
+                Vec::new(),
+                &choice.members,
+                &[],
+                &[],
+                None,
+                true,
+                &settings.project_markers,
+                &HostFs,
+            );
             let root_key = format!("root:{}", choice.root);
             let root_expanded = if self.expanded.contains(&root_key) {
                 true
@@ -478,13 +556,11 @@ impl Views for WorkspacePlugin {
             let projects = if root_expanded {
                 project_entries
                     .into_iter()
-                    .map(|entry| {
-                        workspace_html::ProjectRow {
-                            key: workspace_item_key("managed", &choice.root, &entry.path),
-                            name: entry.name,
-                            detail: self.git_summaries.get(&path_key(&entry.path)).cloned(),
-                            editable: true,
-                        }
+                    .map(|entry| workspace_html::ProjectRow {
+                        key: workspace_item_key("managed", &choice.root, &entry.path),
+                        name: entry.name,
+                        detail: self.git_summaries.get(&path_key(&entry.path)).cloned(),
+                        editable: true,
                     })
                     .collect()
             } else {
@@ -495,6 +571,7 @@ impl Views for WorkspacePlugin {
                 name: choice.name,
                 detail: root_detail,
                 expanded: root_expanded,
+                selected,
                 editable: true,
                 projects,
             });
@@ -524,10 +601,18 @@ impl Views for WorkspacePlugin {
                 mounted_count
             ),
             _ => {
-                let workspace_label = if workspace_count == 1 { "workspace" } else { "workspaces" };
-                let project_label = if total_projects == 1 { "project" } else { "projects" };
+                let workspace_label = if workspace_count == 1 {
+                    "workspace"
+                } else {
+                    "workspaces"
+                };
+                let project_label = if total_projects == 1 {
+                    "project"
+                } else {
+                    "projects"
+                };
                 format!("{workspace_count} {workspace_label} · {total_projects} {project_label}")
-            },
+            }
         };
 
         let v = View::new(Body::Html(workspace_html::render(&rows)))
@@ -611,6 +696,9 @@ impl WorkspacePlugin {
                 self.cmd_view_remove_managed_project(ctx, Some(key))?;
             }
             Some("toggle") if !key.is_empty() => {
+                if let Some(root) = key.strip_prefix("root:") {
+                    self.select_workspace_root(ctx, root)?;
+                }
                 let expanded = if self.expanded.contains(key) {
                     true
                 } else if self.collapsed.contains(key) {
@@ -623,6 +711,63 @@ impl WorkspacePlugin {
             _ => {}
         }
         Ok(())
+    }
+
+    fn select_workspace_root(&mut self, ctx: &Invocation, root: &str) -> Result<(), Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let choices = self
+            .workspace_choices(&project_root, &native, &settings)
+            .unwrap_or_default();
+        let Some(choice) = choices
+            .iter()
+            .find(|choice| paths_equal(&choice.root, root))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.selected_workspace = Some(choice.root.clone());
+        let _ = self.sync_selected_workspace_terminal(
+            &project,
+            &project_root,
+            &native,
+            &settings,
+            &choice,
+            false,
+            None,
+        );
+        Ok(())
+    }
+
+    fn reconcile_workspace_selection(
+        &mut self,
+        project_root: &str,
+        native: &NativeMode,
+        choices: &[WorkspaceChoice],
+    ) -> Option<WorkspaceChoice> {
+        let selected = self
+            .selected_workspace
+            .as_deref()
+            .and_then(|root| {
+                choices
+                    .iter()
+                    .find(|choice| paths_equal(&choice.root, root))
+            })
+            .cloned()
+            .or_else(|| {
+                if native.is_container() {
+                    choices
+                        .iter()
+                        .find(|choice| paths_equal(&choice.root, project_root))
+                        .cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| choices.first().cloned());
+        self.selected_workspace = selected.as_ref().map(|choice| choice.root.clone());
+        selected
     }
 
     fn workspace_choices(
@@ -644,9 +789,15 @@ impl WorkspacePlugin {
                     let Ok(raw) = host::fs::read_file(&join_path(&root, WORKSPACE_FILE)) else {
                         continue;
                     };
-                    if let Some(NativeMode::Container { name, members }) = parse_workspace_json(&root, &raw) {
+                    if let Some(NativeMode::Container { name, members }) =
+                        parse_workspace_json(&root, &raw)
+                    {
                         choices.push(WorkspaceChoice {
-                            name: if name.trim().is_empty() { basename(&root).to_owned() } else { name },
+                            name: if name.trim().is_empty() {
+                                basename(&root).to_owned()
+                            } else {
+                                name
+                            },
                             root,
                             members: members.to_vec(),
                         });
@@ -659,10 +810,17 @@ impl WorkspacePlugin {
 
         if let NativeMode::Container { name, members } = native {
             let root = normalize_path(project_root).to_owned();
-            if !choices.iter().any(|choice| paths_equal(&choice.root, &root)) {
+            if !choices
+                .iter()
+                .any(|choice| paths_equal(&choice.root, &root))
+            {
                 choices.push(WorkspaceChoice {
                     root: root.clone(),
-                    name: if name.trim().is_empty() { basename(&root).to_owned() } else { name.clone() },
+                    name: if name.trim().is_empty() {
+                        basename(&root).to_owned()
+                    } else {
+                        name.clone()
+                    },
                     members: members.clone(),
                 });
             }
@@ -676,9 +834,17 @@ impl WorkspacePlugin {
         Ok(choices)
     }
 
-    fn pick_workspace(&self, title: &str, choices: &[WorkspaceChoice]) -> Result<Option<WorkspaceChoice>, Error> {
+    fn pick_workspace(
+        &self,
+        title: &str,
+        choices: &[WorkspaceChoice],
+    ) -> Result<Option<WorkspaceChoice>, Error> {
         if choices.is_empty() {
-            host::notify(NotificationLevel::Info, "Workspace", "Create a workspace first.");
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                "Create a workspace first.",
+            );
             return Ok(None);
         }
         let items: Vec<PickItem> = choices
@@ -695,7 +861,10 @@ impl WorkspacePlugin {
         let Some(selected) = host::pick(title, &items)? else {
             return Ok(None);
         };
-        Ok(choices.iter().find(|choice| paths_equal(&choice.root, &selected)).cloned())
+        Ok(choices
+            .iter()
+            .find(|choice| paths_equal(&choice.root, &selected))
+            .cloned())
     }
 
     fn save_workspace_choice(
@@ -711,6 +880,11 @@ impl WorkspacePlugin {
             "projects": members,
         }))
         .map_err(|error| Error::Failed(error.to_string()))?;
+        for added in state::get_added_projects(&choice.root) {
+            if !members.iter().any(|member| paths_equal(member, &added)) {
+                state::remove_added_project(&choice.root, &added);
+            }
+        }
         let plan = ProjectionPlan {
             container_root: None,
             dir: choice.root.clone(),
@@ -722,13 +896,75 @@ impl WorkspacePlugin {
             return Ok(false);
         }
         let key = path_key(&choice.root);
-        self.synced_fingerprints.insert(key.clone(), fingerprint(&plan));
+        self.synced_fingerprints
+            .insert(key.clone(), fingerprint(&plan));
         self.sync_states.insert(key, state);
         host::refresh_view(VIEW_ID);
         Ok(true)
     }
 
-    fn cmd_add_managed_project(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn resolve_ui_directory(
+        &mut self,
+        project: &Project,
+        project_root: &str,
+        path: &str,
+    ) -> Result<String, Error> {
+        let path = normalize_path(path);
+        let relative = if path == "~" {
+            Some("")
+        } else {
+            path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+        };
+        let Some(relative) = relative else {
+            return Ok(path.to_owned());
+        };
+        if self.host_home.is_none() {
+            let result = if root::is_windows_path(project_root) {
+                project.run_process(
+                    "powershell",
+                    &[
+                        "-NoProfile".into(),
+                        "-NonInteractive".into(),
+                        "-Command".into(),
+                        "[Environment]::GetFolderPath('UserProfile')".into(),
+                    ],
+                    None,
+                )
+            } else {
+                project.run_process("sh", &["-c".into(), "printf '%s' \"$HOME\"".into()], None)
+            };
+            let out = result?;
+            if out.status != Some(0) {
+                let detail = if out.stderr.trim().is_empty() {
+                    format!("process exited with {:?}", out.status)
+                } else {
+                    out.stderr.trim().to_owned()
+                };
+                return Err(Error::Failed(format!(
+                    "failed to resolve host home directory: {detail}"
+                )));
+            }
+            let home = normalize_path(out.stdout.trim()).to_owned();
+            if home.is_empty() {
+                return Err(Error::Failed(
+                    "failed to resolve host home directory: empty path".into(),
+                ));
+            }
+            self.host_home = Some(home);
+        }
+        let home = self.host_home.as_deref().expect("host home initialized");
+        Ok(if relative.is_empty() {
+            home.to_owned()
+        } else {
+            join_path(home, relative)
+        })
+    }
+
+    fn cmd_add_managed_project(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
@@ -736,19 +972,33 @@ impl WorkspacePlugin {
         let choice = match arg {
             Some(key) => {
                 let root = key.strip_prefix("root:").unwrap_or(key);
-                choices.iter().find(|choice| paths_equal(&choice.root, root)).cloned()
+                choices
+                    .iter()
+                    .find(|choice| paths_equal(&choice.root, root))
+                    .cloned()
             }
             None => self.pick_workspace("Add Project to Workspace", &choices)?,
         };
         let Some(choice) = choice else {
             return Ok(None);
         };
-        let Some(selected) = host::pick_directory(&format!("Add Project to `{}`", choice.name), Some(&choice.root))? else {
+        let initial = self.resolve_ui_directory(&project, &project_root, &choice.root)?;
+        let Some(selected) =
+            host::pick_directory(&format!("Add Project to `{}`", choice.name), Some(&initial))?
+        else {
             return Ok(None);
         };
         let path = normalize_path(&selected).to_owned();
-        if choice.members.iter().any(|member| paths_equal(member, &path)) {
-            host::notify(NotificationLevel::Info, "Workspace", "That project is already in this workspace.");
+        if choice
+            .members
+            .iter()
+            .any(|member| paths_equal(member, &path))
+        {
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                "That project is already in this workspace.",
+            );
             return Ok(None);
         }
         let mut members = choice.members.clone();
@@ -773,7 +1023,11 @@ impl WorkspacePlugin {
             return Ok(None);
         };
         if choice.members.is_empty() {
-            host::notify(NotificationLevel::Info, "Workspace", "This workspace has no projects.");
+            host::notify(
+                NotificationLevel::Info,
+                "Workspace",
+                "This workspace has no projects.",
+            );
             return Ok(None);
         }
         let items: Vec<PickItem> = choice
@@ -781,7 +1035,8 @@ impl WorkspacePlugin {
             .iter()
             .map(|path| PickItem::new(path, basename(path)).description(path))
             .collect();
-        let Some(selected) = host::pick(&format!("Remove Project from `{}`", choice.name), &items)? else {
+        let Some(selected) = host::pick(&format!("Remove Project from `{}`", choice.name), &items)?
+        else {
             return Ok(None);
         };
         let members: Vec<String> = choice
@@ -801,17 +1056,30 @@ impl WorkspacePlugin {
         Ok(None)
     }
 
-    fn cmd_view_remove_managed_project(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_view_remove_managed_project(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let Some(key) = arg else { return Ok(None) };
-        let Some((workspace_root, path)) = parse_managed_item_key(key) else { return Ok(None) };
+        let Some((workspace_root, path)) = parse_managed_item_key(key) else {
+            return Ok(None);
+        };
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
         let choices = self.workspace_choices(&project_root, &native, &settings)?;
-        let Some(choice) = choices.into_iter().find(|choice| paths_equal(&choice.root, &workspace_root)) else {
+        let Some(choice) = choices
+            .into_iter()
+            .find(|choice| paths_equal(&choice.root, &workspace_root))
+        else {
             return Ok(None);
         };
-        if !choice.members.iter().any(|member| paths_equal(member, &path)) {
+        if !choice
+            .members
+            .iter()
+            .any(|member| paths_equal(member, &path))
+        {
             return Ok(None);
         }
         let remaining: Vec<String> = choice
@@ -831,7 +1099,11 @@ impl WorkspacePlugin {
         Ok(None)
     }
 
-    fn cmd_delete_workspace(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_delete_workspace(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
@@ -844,7 +1116,10 @@ impl WorkspacePlugin {
         let choice = match arg {
             Some(key) => {
                 let root = key.strip_prefix("root:").unwrap_or(key);
-                choices.iter().find(|choice| paths_equal(&choice.root, root)).cloned()
+                choices
+                    .iter()
+                    .find(|choice| paths_equal(&choice.root, root))
+                    .cloned()
             }
             None => self.pick_workspace("Delete Workspace", &choices)?,
         };
@@ -900,11 +1175,21 @@ impl WorkspacePlugin {
                 let key = path_key(&choice.root);
                 self.synced_fingerprints.remove(&key);
                 self.sync_states.remove(&key);
+                if self
+                    .selected_workspace
+                    .as_deref()
+                    .is_some_and(|root| paths_equal(root, &choice.root))
+                {
+                    self.selected_workspace = None;
+                }
                 host::refresh_view(VIEW_ID);
                 host::notify(
                     NotificationLevel::Info,
                     "Workspace",
-                    &format!("Deleted workspace `{}`. Original projects were not changed.", choice.name),
+                    &format!(
+                        "Deleted workspace `{}`. Original projects were not changed.",
+                        choice.name
+                    ),
                 );
                 if let Some(fallback) = fallback {
                     host::open_project(&fallback, false)?;
@@ -920,7 +1205,11 @@ impl WorkspacePlugin {
                 Err(Error::Failed(message))
             }
             Err(error) => {
-                host::notify(NotificationLevel::Warning, "Workspace: Delete Failed", &error.to_string());
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Workspace: Delete Failed",
+                    &error.to_string(),
+                );
                 Ok(None)
             }
         }
@@ -939,7 +1228,12 @@ impl WorkspacePlugin {
             .ok_or_else(|| Error::Failed("no project is open in this window".into()))
     }
 
-    fn resolve_workspace(&self, project_root: &str, native: &NativeMode, settings: &Settings) -> Resolved {
+    fn resolve_workspace(
+        &self,
+        project_root: &str,
+        native: &NativeMode,
+        settings: &Settings,
+    ) -> Resolved {
         if native.is_container() {
             return Resolved {
                 root: normalize_path(project_root).to_owned(),
@@ -1030,14 +1324,21 @@ impl WorkspacePlugin {
         (merged, fs_denied)
     }
 
-    fn execute_ide_action(&self, action: &str, arg: Option<&str>, purpose: &str) -> Result<bool, Error> {
+    fn execute_ide_action(
+        &self,
+        action: &str,
+        arg: Option<&str>,
+        purpose: &str,
+    ) -> Result<bool, Error> {
         match host::execute_command(action, arg) {
             Ok(_) => Ok(true),
             Err(Error::Denied(_)) => {
                 host::notify(
                     NotificationLevel::Warning,
                     "Workspace: Permission Required",
-                    &format!("Grant `ide.commands` in Settings › Plugins › Workspace to {purpose}."),
+                    &format!(
+                        "Grant `ide.commands` in Settings › Plugins › Workspace to {purpose}."
+                    ),
                 );
                 Ok(false)
             }
@@ -1076,7 +1377,8 @@ impl WorkspacePlugin {
         if resolved.source != Source::ParentFallback {
             return;
         }
-        let already_shown = matches!(host::storage::get(FALLBACK_HINT_KEY), Ok(Some(v)) if v == "1");
+        let already_shown =
+            matches!(host::storage::get(FALLBACK_HINT_KEY), Ok(Some(v)) if v == "1");
         if already_shown {
             return;
         }
@@ -1099,7 +1401,8 @@ impl WorkspacePlugin {
         // workspace member root (sorted alphabetically). Filter out member roots owned by an
         // open Container/Attached workspace so we only sync top-level workspaces and never let
         // a member clobber the global status bar.
-        let mut loaded: Vec<(Project, String, NativeMode)> = Vec::with_capacity(open_projects.len());
+        let mut loaded: Vec<(Project, String, NativeMode)> =
+            Vec::with_capacity(open_projects.len());
         for project in open_projects {
             if let Ok(project_root) = project.root() {
                 let native = read_native_mode(&project, &project_root);
@@ -1127,7 +1430,9 @@ impl WorkspacePlugin {
                 }
                 Some(SyncState::WaitingForTrust) => any_waiting = true,
                 None if interactive_event && single_window => {
-                    if let Some(SyncState::Synced(dir)) = self.sync_states.get(&path_key(project_root)).cloned() {
+                    if let Some(SyncState::Synced(dir)) =
+                        self.sync_states.get(&path_key(project_root)).cloned()
+                    {
                         self.maybe_switch_to_named_workspace(project, project_root, &dir);
                     }
                 }
@@ -1138,9 +1443,7 @@ impl WorkspacePlugin {
                 status_updated = true;
             }
         }
-        if !status_updated
-            && let Some(&first_idx) = top_indices.first()
-        {
+        if !status_updated && let Some(&first_idx) = top_indices.first() {
             let (project, project_root, _) = &loaded[first_idx];
             self.update_status_bar(project, project_root, false);
         }
@@ -1152,10 +1455,17 @@ impl WorkspacePlugin {
     /// terminal tab hardcodes `newTab(project.root)` and ignores `settings.toml` `startDirectory`.
     /// Switching the window to the materialized `~/.openidea/workspaces/<name>` directory makes
     /// BOTH `pwd` (`<name>`) and `ls` (all configured projects) work in every terminal tab.
-    fn maybe_switch_to_named_workspace(&mut self, project: &Project, project_root: &str, synced_dir: &str) {
+    fn maybe_switch_to_named_workspace(
+        &mut self,
+        project: &Project,
+        project_root: &str,
+        synced_dir: &str,
+    ) {
         let settings = Settings::load();
         let native = read_native_mode(project, project_root);
-        if !container_folder_name_differs(project_root, &native) || paths_equal(synced_dir, project_root) {
+        if !container_folder_name_differs(project_root, &native)
+            || paths_equal(synced_dir, project_root)
+        {
             return;
         }
         let key = path_key(project_root);
@@ -1185,7 +1495,8 @@ impl WorkspacePlugin {
         let body = format!(
             "Synced `{name}` at `{synced_dir}`. Switch to this workspace folder so built-in terminals show `pwd` = `{name}`."
         );
-        if host::notify_with_actions(NotificationLevel::Info, "Workspace", &body, &actions).is_err() {
+        if host::notify_with_actions(NotificationLevel::Info, "Workspace", &body, &actions).is_err()
+        {
             host::notify(NotificationLevel::Info, "Workspace", &body);
         }
     }
@@ -1211,7 +1522,8 @@ impl WorkspacePlugin {
         let settings = Settings::load();
         let native = read_native_mode(project, project_root);
         let resolved = self.resolve_workspace(project_root, &native, &settings);
-        let (entries, _) = self.load_workspace_projects(&resolved, project_root, &native, &settings);
+        let (entries, _) =
+            self.load_workspace_projects(&resolved, project_root, &native, &settings);
         let name = workspace_root_label(&native, &resolved.root);
         self.apply_status_bar(name, &resolved.root, entries.len(), per_window);
     }
@@ -1254,27 +1566,32 @@ impl WorkspacePlugin {
         let native = read_native_mode(project, project_root);
         let resolved = self.resolve_workspace(project_root, &native, &settings);
         let key = path_key(project_root);
-        let Some(plan) = self.compute_projection(&resolved, project_root, &native, &settings) else {
+        let Some(plan) = self.compute_projection(&resolved, project_root, &native, &settings)
+        else {
             self.synced_fingerprints.remove(&key);
             self.sync_states.remove(&key);
-            maybe_clear_managed_terminal_setting(project, &settings.isolated_dir);
+            if self.selected_workspace.is_none() {
+                maybe_clear_managed_terminal_setting(project, &settings.isolated_dir);
+            }
             return None;
         };
         let fp = fingerprint(&plan);
         if !force && self.synced_fingerprints.get(&key).map(String::as_str) == Some(fp.as_str()) {
             return None;
         }
-        let should_notify =
-            notify_if_denied || (!self.shell_permission_hint_shown && should_sync_terminal_setting(&native));
+        let should_notify = notify_if_denied
+            || (!self.shell_permission_hint_shown && should_sync_terminal_setting(&native));
         let state = self.sync_projection(project, project_root, &plan, should_notify, false);
         self.sync_states.insert(key.clone(), state.clone());
         match &state {
             SyncState::Synced(dir) => {
                 self.synced_fingerprints.insert(key, fp);
-                if should_sync_terminal_setting(&native) && !paths_equal(dir, project_root) {
-                    sync_container_terminal_setting(project, dir);
-                } else if !should_sync_terminal_setting(&native) {
-                    maybe_clear_managed_terminal_setting(project, &settings.isolated_dir);
+                if self.selected_workspace.is_none() {
+                    if should_sync_terminal_setting(&native) && !paths_equal(dir, project_root) {
+                        sync_container_terminal_setting(project, dir);
+                    } else if !should_sync_terminal_setting(&native) {
+                        maybe_clear_managed_terminal_setting(project, &settings.isolated_dir);
+                    }
                 }
             }
             SyncState::CapabilityDenied(_) => {
@@ -1285,13 +1602,131 @@ impl WorkspacePlugin {
         Some(state)
     }
 
-    fn cmd_open_terminal(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
+    fn sync_selected_workspace_terminal(
+        &mut self,
+        project: &Project,
+        project_root: &str,
+        native: &NativeMode,
+        settings: &Settings,
+        choice: &WorkspaceChoice,
+        force: bool,
+        active_state: Option<&SyncState>,
+    ) -> String {
+        let key = path_key(&choice.root);
+        let is_active_container = native.is_container() && paths_equal(&choice.root, project_root);
+        let target = if is_active_container
+            && !force
+            && let Some(state) = active_state
+        {
+            match state {
+                SyncState::Synced(dir) => dir.clone(),
+                SyncState::Failed(_)
+                | SyncState::CapabilityDenied(_)
+                | SyncState::WaitingForTrust => choice.root.clone(),
+            }
+        } else {
+            let plan = if is_active_container {
+                let resolved = self.resolve_workspace(project_root, native, settings);
+                self.compute_projection(&resolved, project_root, native, settings)
+            } else {
+                Some(ProjectionPlan {
+                    container_root: None,
+                    dir: choice.root.clone(),
+                    links: assign_link_names(&choice.members),
+                    workspace_json: None,
+                })
+            };
+            let Some(plan) = plan else {
+                self.synced_fingerprints.remove(&key);
+                self.sync_states.remove(&key);
+                sync_container_terminal_setting(project, &choice.root);
+                return choice.root.clone();
+            };
+            let fp = fingerprint(&plan);
+            let cached_dir = if !force
+                && self.synced_fingerprints.get(&key).map(String::as_str) == Some(fp.as_str())
+            {
+                match self.sync_states.get(&key) {
+                    Some(SyncState::Synced(dir)) => Some(dir.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(dir) = cached_dir {
+                dir
+            } else {
+                let state = self.sync_projection(project, project_root, &plan, true, true);
+                self.sync_states.insert(key.clone(), state.clone());
+                match state {
+                    SyncState::Synced(dir) => {
+                        self.synced_fingerprints.insert(key, fp);
+                        dir
+                    }
+                    SyncState::Failed(_)
+                    | SyncState::CapabilityDenied(_)
+                    | SyncState::WaitingForTrust => {
+                        self.synced_fingerprints.remove(&key);
+                        choice.root.clone()
+                    }
+                }
+            }
+        };
+        sync_container_terminal_setting(project, &target);
+        target
+    }
+
+    fn cmd_open_terminal(
+        &mut self,
+        ctx: &Invocation,
+        selected_root: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
-        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        let choices = self
+            .workspace_choices(&project_root, &native, &settings)
+            .unwrap_or_default();
+        let selected = if let Some(root) = selected_root {
+            let Some(choice) = choices
+                .iter()
+                .find(|choice| paths_equal(&choice.root, root))
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let changed = self
+                .selected_workspace
+                .as_deref()
+                .map_or(true, |current| !paths_equal(current, &choice.root));
+            self.selected_workspace = Some(choice.root.clone());
+            if changed {
+                host::refresh_view(VIEW_ID);
+            }
+            Some(choice)
+        } else {
+            self.reconcile_workspace_selection(&project_root, &native, &choices)
+        };
 
-        let target_dir = match self.compute_projection(&resolved, &project_root, &native, &settings) {
+        if let Some(choice) = selected {
+            let target = self.sync_selected_workspace_terminal(
+                &project,
+                &project_root,
+                &native,
+                &settings,
+                &choice,
+                true,
+                None,
+            );
+            if !self.open_terminal_at(&target)? {
+                return Ok(None);
+            }
+            return Ok(Some(target));
+        }
+
+        let resolved = self.resolve_workspace(&project_root, &native, &settings);
+        let target_dir = match self.compute_projection(&resolved, &project_root, &native, &settings)
+        {
             Some(plan) => {
                 let state = self.sync_projection(&project, &project_root, &plan, true, true);
                 let key = path_key(&project_root);
@@ -1299,7 +1734,9 @@ impl WorkspacePlugin {
                 match state {
                     SyncState::Synced(dir) => {
                         self.synced_fingerprints.insert(key, fingerprint(&plan));
-                        if should_sync_terminal_setting(&native) && !paths_equal(&dir, &project_root) {
+                        if should_sync_terminal_setting(&native)
+                            && !paths_equal(&dir, &project_root)
+                        {
                             sync_container_terminal_setting(&project, &dir);
                         }
                         dir
@@ -1326,7 +1763,11 @@ impl WorkspacePlugin {
         };
         let name = raw_name.trim().to_owned();
         if name.is_empty() {
-            host::notify(NotificationLevel::Warning, "Workspace", "Workspace name cannot be empty.");
+            host::notify(
+                NotificationLevel::Warning,
+                "Workspace",
+                "Workspace name cannot be empty.",
+            );
             return Ok(None);
         }
 
@@ -1347,10 +1788,13 @@ impl WorkspacePlugin {
             // Extend OpenIDEA's default 5s command timeout to the 60s background budget
             // so cold-starting Windows PowerShell 5.1 under AV/Defender never times out.
             let _task = host::begin_task("Workspace: Creating isolated workspace", false);
-            let (ps_args, ps_stdin) = create_workspace_powershell_command(&target_dir, &ws_json, &links);
+            let (ps_args, ps_stdin) =
+                create_workspace_powershell_command(&target_dir, &ws_json, &links);
             match project.run_process("powershell", &ps_args, Some(&ps_stdin)) {
                 Ok(out) => Ok(out),
-                Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
+                Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => {
+                    Err(Error::Denied(msg))
+                }
                 Err(Error::Denied(cap)) => {
                     let sh_args = create_workspace_command_args(&target_dir, &links);
                     match project.run_process("sh", &sh_args, Some(&ws_json)) {
@@ -1395,10 +1839,16 @@ impl WorkspacePlugin {
                 return Ok(None);
             }
             Err(Error::Denied(_)) => {
-                let cap = if is_win { "process:powershell" } else { "process:sh" };
+                let cap = if is_win {
+                    "process:powershell"
+                } else {
+                    "process:sh"
+                };
                 notify_permission_required(
                     "Workspace: Permission Required",
-                    &format!("Grant `{cap}` in Settings › Plugins › Workspace to create isolated workspaces."),
+                    &format!(
+                        "Grant `{cap}` in Settings › Plugins › Workspace to create isolated workspaces."
+                    ),
                 );
                 return Ok(None);
             }
@@ -1424,7 +1874,8 @@ impl WorkspacePlugin {
         let native = read_native_mode(&project, &project_root);
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
 
-        let Some(plan) = self.compute_projection(&resolved, &project_root, &native, &settings) else {
+        let Some(plan) = self.compute_projection(&resolved, &project_root, &native, &settings)
+        else {
             host::notify(
                 NotificationLevel::Info,
                 "Workspace",
@@ -1441,7 +1892,10 @@ impl WorkspacePlugin {
             return Ok(None);
         };
         self.synced_fingerprints.insert(key, fingerprint(&plan));
-        if should_sync_terminal_setting(&native) && !paths_equal(&dir, &project_root) {
+        if self.selected_workspace.is_none()
+            && should_sync_terminal_setting(&native)
+            && !paths_equal(&dir, &project_root)
+        {
             sync_container_terminal_setting(&project, &dir);
         }
         host::refresh_view(VIEW_ID);
@@ -1466,7 +1920,8 @@ impl WorkspacePlugin {
             return Ok(None);
         }
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
-        let Some(plan) = self.compute_projection(&resolved, &project_root, &native, &settings) else {
+        let Some(plan) = self.compute_projection(&resolved, &project_root, &native, &settings)
+        else {
             host::notify(
                 NotificationLevel::Info,
                 "Workspace",
@@ -1481,7 +1936,8 @@ impl WorkspacePlugin {
             host::refresh_view(VIEW_ID);
             return Ok(None);
         };
-        self.synced_fingerprints.insert(key.clone(), fingerprint(&plan));
+        self.synced_fingerprints
+            .insert(key.clone(), fingerprint(&plan));
         let name = workspace_root_label(&native, &project_root);
         if paths_equal(&dir, &project_root) {
             host::notify(
@@ -1491,7 +1947,9 @@ impl WorkspacePlugin {
             );
             return Ok(Some(dir));
         }
-        sync_container_terminal_setting(&project, &dir);
+        if self.selected_workspace.is_none() {
+            sync_container_terminal_setting(&project, &dir);
+        }
         self.switched_from.insert(key);
         host::open_project(&dir, false)?;
         host::notify(
@@ -1529,7 +1987,8 @@ impl WorkspacePlugin {
                         }
                     }
                 } else if settings.isolated_mode == IsolatedMode::Always {
-                    let (entries, _) = self.load_workspace_projects(resolved, project_root, native, settings);
+                    let (entries, _) =
+                        self.load_workspace_projects(resolved, project_root, native, settings);
                     member_paths.extend(entries.into_iter().map(|e| e.path));
                 }
             }
@@ -1563,12 +2022,16 @@ impl WorkspacePlugin {
             let (ps_args, ps_stdin) = sync_powershell_command(plan);
             match project.run_process("powershell", &ps_args, Some(&ps_stdin)) {
                 Ok(out) => Ok(out),
-                Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
+                Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => {
+                    Err(Error::Denied(msg))
+                }
                 Err(Error::Denied(cap)) => {
                     let sh_args = sync_command_args(plan);
                     match project.run_process("sh", &sh_args, plan.workspace_json.as_deref()) {
                         Ok(out) => Ok(out),
-                        Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => Err(Error::Denied(msg)),
+                        Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => {
+                            Err(Error::Denied(msg))
+                        }
                         Err(_) => Err(Error::Denied(cap)),
                     }
                 }
@@ -1610,7 +2073,9 @@ impl WorkspacePlugin {
                     host::notify(
                         NotificationLevel::Warning,
                         "Workspace: Link Sync Failed",
-                        &format!("Could not sync isolated workspace links ({msg}); using physical root."),
+                        &format!(
+                            "Could not sync isolated workspace links ({msg}); using physical root."
+                        ),
                     );
                 }
                 SyncState::Failed(msg)
@@ -1626,8 +2091,16 @@ impl WorkspacePlugin {
                 SyncState::WaitingForTrust
             }
             Err(Error::Denied(_)) => {
-                let cap = if is_win { "process:powershell" } else { "process:sh" };
-                let link_kind = if is_win { "directory junction" } else { "symlink" };
+                let cap = if is_win {
+                    "process:powershell"
+                } else {
+                    "process:sh"
+                };
+                let link_kind = if is_win {
+                    "directory junction"
+                } else {
+                    "symlink"
+                };
                 if notify_if_denied {
                     notify_permission_required(
                         "Workspace: Permission Required for Isolation",
@@ -1666,7 +2139,8 @@ impl WorkspacePlugin {
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
         // Ensure a newly opened workspace is synced as soon as its sidebar renders (cached O(1) afterwards).
         let _ = self.sync_project_workspace(&project, &project_root, false, false);
-        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let (entries, fs_denied) =
+            self.load_workspace_projects(&resolved, &project_root, &native, &settings);
 
         let unmounted: Vec<&ProjectEntry> = entries.iter().filter(|e| !e.is_mounted).collect();
         if unmounted.is_empty() {
@@ -1684,7 +2158,10 @@ impl WorkspacePlugin {
             .map(|p| PickItem::new(&p.path, &p.name).description(&p.path))
             .collect();
 
-        let title = format!("Attach Projects to Project View — {}", workspace_root_label(&native, &resolved.root));
+        let title = format!(
+            "Attach Projects to Project View — {}",
+            workspace_root_label(&native, &resolved.root)
+        );
         let Some(selected) = host::pick_many(&title, &items)? else {
             return Ok(None);
         };
@@ -1755,7 +2232,8 @@ impl WorkspacePlugin {
         let native = read_native_mode(&project, &project_root);
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
 
-        let Some(chosen) = host::pick_directory("Add Project to Workspace", Some(&resolved.root))? else {
+        let Some(chosen) = host::pick_directory("Add Project to Workspace", Some(&resolved.root))?
+        else {
             return Ok(None);
         };
         let norm = normalize_path(&chosen).to_owned();
@@ -1792,7 +2270,9 @@ impl WorkspacePlugin {
         let native = read_native_mode(&project, &project_root);
         let current = self.resolve_workspace(&project_root, &native, &settings);
 
-        let Some(chosen) = host::pick_directory("Select Workspace Root Directory", Some(&current.root))? else {
+        let Some(chosen) =
+            host::pick_directory("Select Workspace Root Directory", Some(&current.root))?
+        else {
             return Ok(None);
         };
         let norm = normalize_path(&chosen).to_owned();
@@ -1825,14 +2305,22 @@ impl WorkspacePlugin {
 
     fn cmd_view_reveal_project(&self, arg: Option<&str>) -> Result<Option<String>, Error> {
         let Some(key) = arg else { return Ok(None) };
-        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
+        let Some((_kind, path)) = parse_item_key(key) else {
+            return Ok(None);
+        };
         host::select_in_project_view(NATIVE_PROJECT_VIEW_ID, path, Some(true))?;
         Ok(Some(path.to_owned()))
     }
 
-    fn cmd_view_attach_project(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_view_attach_project(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let Some(key) = arg else { return Ok(None) };
-        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
+        let Some((_kind, path)) = parse_item_key(key) else {
+            return Ok(None);
+        };
         if self.attach_folder_to_project_view(path)? {
             self.try_background_sync_links(ctx);
             return Ok(Some(path.to_owned()));
@@ -1840,9 +2328,15 @@ impl WorkspacePlugin {
         Ok(None)
     }
 
-    fn cmd_view_detach_project(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_view_detach_project(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let Some(key) = arg else { return Ok(None) };
-        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
+        let Some((_kind, path)) = parse_item_key(key) else {
+            return Ok(None);
+        };
         let (project, project_root) = self.active_project(ctx)?;
         let native = read_native_mode(&project, &project_root);
 
@@ -1858,7 +2352,11 @@ impl WorkspacePlugin {
         let settings = Settings::load();
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
         let action = native.detach_action();
-        if self.execute_ide_action(action, Some(path), "detach a project from the Project panel")? {
+        if self.execute_ide_action(
+            action,
+            Some(path),
+            "detach a project from the Project panel",
+        )? {
             state::remove_added_project(&resolved.root, path);
             host::refresh_view(VIEW_ID);
             self.try_background_sync_links(ctx);
@@ -1867,18 +2365,33 @@ impl WorkspacePlugin {
         Ok(None)
     }
 
-    fn cmd_view_open_project(&self, arg: Option<&str>, new_window: bool) -> Result<Option<String>, Error> {
+    fn cmd_view_open_project(
+        &self,
+        arg: Option<&str>,
+        new_window: bool,
+    ) -> Result<Option<String>, Error> {
         let Some(key) = arg else { return Ok(None) };
-        let Some((_kind, path)) = parse_item_key(key) else { return Ok(None) };
-        host::open_project(path, new_window)?;
-        Ok(Some(path.to_owned()))
+        let path = if key.starts_with("managed:") {
+            parse_managed_item_key(key).map(|(_, path)| path)
+        } else {
+            parse_item_key(key).map(|(_, path)| path.to_owned())
+        };
+        let Some(path) = path else { return Ok(None) };
+        host::open_project(&path, new_window)?;
+        Ok(Some(path))
     }
 
-    fn cmd_view_open_terminal(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_view_open_terminal(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let Some(key) = arg else { return Ok(None) };
-        let Some((kind, path)) = parse_item_key(key) else { return Ok(None) };
+        let Some((kind, path)) = parse_item_key(key) else {
+            return Ok(None);
+        };
         if kind == "root" {
-            return self.cmd_open_terminal(ctx);
+            return self.cmd_open_terminal(ctx, Some(path));
         }
         if self.open_terminal_at(path)? {
             return Ok(Some(path.to_owned()));
@@ -1886,9 +2399,15 @@ impl WorkspacePlugin {
         Ok(None)
     }
 
-    fn cmd_remove_project(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_remove_project(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let Some(key) = arg else { return Ok(None) };
-        let Some((kind, path)) = parse_item_key(key) else { return Ok(None) };
+        let Some((kind, path)) = parse_item_key(key) else {
+            return Ok(None);
+        };
         if kind != "project" && kind != "added" {
             return Ok(None);
         }
@@ -1917,7 +2436,8 @@ impl WorkspacePlugin {
         let native = read_native_mode(&project, &project_root);
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
 
-        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let (entries, fs_denied) =
+            self.load_workspace_projects(&resolved, &project_root, &native, &settings);
         if entries.is_empty() {
             let msg = if fs_denied {
                 "Grant optional `fs.read:~/` or add projects in the Workspace panel first."
@@ -1939,7 +2459,10 @@ impl WorkspacePlugin {
             })
             .collect();
 
-        let title = format!("Switch Project — {}", workspace_root_label(&native, &resolved.root));
+        let title = format!(
+            "Switch Project — {}",
+            workspace_root_label(&native, &resolved.root)
+        );
         if let Some(chosen) = host::pick(&title, &items)? {
             if native.is_mounted(&chosen, &project_root) && !settings.open_in_new_window {
                 host::select_in_project_view(NATIVE_PROJECT_VIEW_ID, &chosen, Some(true))?;
@@ -1951,21 +2474,46 @@ impl WorkspacePlugin {
         Ok(None)
     }
 
+    fn project_terminal_root_item(
+        &mut self,
+        project_root: &str,
+        native: &NativeMode,
+        resolved: &Resolved,
+    ) -> PickItem {
+        let settings = Settings::load();
+        let choices = self
+            .workspace_choices(project_root, native, &settings)
+            .unwrap_or_default();
+        let selected = self.reconcile_workspace_selection(project_root, native, &choices);
+        if let Some(choice) = selected {
+            PickItem::new(
+                "__workspace_root__",
+                &format!("{} (workspace root)", choice.name),
+            )
+            .description(&choice.root)
+        } else {
+            PickItem::new(
+                "__workspace_root__",
+                &format!(
+                    "{} (workspace root)",
+                    workspace_root_label(native, &resolved.root)
+                ),
+            )
+            .description(&resolved.root)
+        }
+    }
+
     fn cmd_project_terminal(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
         let native = read_native_mode(&project, &project_root);
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
-        let (entries, _fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let root_item = self.project_terminal_root_item(&project_root, &native, &resolved);
+        let (entries, _fs_denied) =
+            self.load_workspace_projects(&resolved, &project_root, &native, &settings);
 
         let mut items = Vec::with_capacity(entries.len() + 1);
-        items.push(
-            PickItem::new(
-                "__workspace_root__",
-                &format!("{} (workspace root)", workspace_root_label(&native, &resolved.root)),
-            )
-            .description(&resolved.root),
-        );
+        items.push(root_item);
         for p in &entries {
             let label = if p.is_current {
                 format!("{} (current)", p.name)
@@ -1977,7 +2525,7 @@ impl WorkspacePlugin {
 
         if let Some(chosen) = host::pick("Open Terminal in Project", &items)? {
             if chosen == "__workspace_root__" {
-                return self.cmd_open_terminal(ctx);
+                return self.cmd_open_terminal(ctx, None);
             }
             if self.open_terminal_at(&chosen)? {
                 return Ok(Some(chosen));
@@ -1992,7 +2540,8 @@ impl WorkspacePlugin {
         let native = read_native_mode(&project, &project_root);
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
 
-        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let (entries, fs_denied) =
+            self.load_workspace_projects(&resolved, &project_root, &native, &settings);
         let repos: Vec<&ProjectEntry> = entries.iter().filter(|p| p.is_git || fs_denied).collect();
         if repos.is_empty() {
             host::notify(
@@ -2046,7 +2595,10 @@ impl WorkspacePlugin {
         let report = format_status_table(&resolved.root, &rows);
         write_output(&report)?;
 
-        let dirty = rows.iter().filter(|(_, r)| matches!(r, Ok(s) if !s.is_clean())).count();
+        let dirty = rows
+            .iter()
+            .filter(|(_, r)| matches!(r, Ok(s) if !s.is_clean()))
+            .count();
         let errors = rows.iter().filter(|(_, r)| r.is_err()).count();
         host::notify(
             NotificationLevel::Info,
@@ -2067,7 +2619,8 @@ impl WorkspacePlugin {
         let native = read_native_mode(&project, &project_root);
         let resolved = self.resolve_workspace(&project_root, &native, &settings);
 
-        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let (entries, fs_denied) =
+            self.load_workspace_projects(&resolved, &project_root, &native, &settings);
         let repos: Vec<&ProjectEntry> = entries.iter().filter(|p| p.is_git || fs_denied).collect();
         if repos.is_empty() {
             host::notify(
@@ -2124,8 +2677,14 @@ impl WorkspacePlugin {
         let report = format_pull_report(&resolved.root, &rows);
         write_output(&report)?;
 
-        let updated = rows.iter().filter(|(_, o)| matches!(o, PullOutcome::Updated(_))).count();
-        let failed = rows.iter().filter(|(_, o)| matches!(o, PullOutcome::Failed(_))).count();
+        let updated = rows
+            .iter()
+            .filter(|(_, o)| matches!(o, PullOutcome::Updated(_)))
+            .count();
+        let failed = rows
+            .iter()
+            .filter(|(_, o)| matches!(o, PullOutcome::Failed(_)))
+            .count();
         let level = if failed > 0 {
             NotificationLevel::Warning
         } else {
@@ -2152,25 +2711,32 @@ impl WorkspacePlugin {
 
         let mode_str = match &native {
             NativeMode::Container { name, members } => {
-                format!("Native Container Workspace `{name}` ({} members)", members.len())
+                format!(
+                    "Native Container Workspace `{name}` ({} members)",
+                    members.len()
+                )
             }
             NativeMode::Attached { members, .. } => {
-                format!("Primary project with {} attached root(s)", members.len().saturating_sub(1))
+                format!(
+                    "Primary project with {} attached root(s)",
+                    members.len().saturating_sub(1)
+                )
             }
             NativeMode::Single => "Single project".to_owned(),
         };
 
-        let projection_info = match self.compute_projection(&resolved, &project_root, &native, &settings) {
-            Some(plan) => {
-                let backend = if is_windows_host(&project_root, &plan) {
-                    "Windows junctions"
-                } else {
-                    "symlinks"
-                };
-                format!("{} ({} {backend})", plan.dir, plan.links.len())
-            }
-            None => format!("{} (direct physical root)", resolved.root),
-        };
+        let projection_info =
+            match self.compute_projection(&resolved, &project_root, &native, &settings) {
+                Some(plan) => {
+                    let backend = if is_windows_host(&project_root, &plan) {
+                        "Windows junctions"
+                    } else {
+                        "symlinks"
+                    };
+                    format!("{} ({} {backend})", plan.dir, plan.links.len())
+                }
+                None => format!("{} (direct physical root)", resolved.root),
+            };
 
         let sync_status_str = match self.sync_states.get(&path_key(&project_root)) {
             Some(SyncState::Synced(dir)) => format!("synced ({dir})"),
@@ -2201,7 +2767,8 @@ impl WorkspacePlugin {
             project_root
         );
 
-        let (entries, fs_denied) = self.load_workspace_projects(&resolved, &project_root, &native, &settings);
+        let (entries, fs_denied) =
+            self.load_workspace_projects(&resolved, &project_root, &native, &settings);
         if fs_denied {
             out.push_str(
                 "Note: `fs.read:~/` is not granted — showing only active, mounted, and manually added projects.\n\n",
@@ -2293,9 +2860,15 @@ mod tests {
         host.set_project_root(Some("/Users/alice/projects/app-a"));
         host.add_external_file("/Users/alice/projects/.openidea-workspace", "");
         host.add_external_file("/Users/alice/projects/app-a/Cargo.toml", "[package]");
-        host.add_external_file("/Users/alice/projects/app-a/.git/HEAD", "ref: refs/heads/main");
+        host.add_external_file(
+            "/Users/alice/projects/app-a/.git/HEAD",
+            "ref: refs/heads/main",
+        );
         host.add_external_file("/Users/alice/projects/app-b/package.json", "{}");
-        host.add_external_file("/Users/alice/projects/app-b/.git/HEAD", "ref: refs/heads/main");
+        host.add_external_file(
+            "/Users/alice/projects/app-b/.git/HEAD",
+            "ref: refs/heads/main",
+        );
         host.add_external_file("/Users/alice/projects/scratch/notes.txt", "hello");
         host
     }
@@ -2311,7 +2884,9 @@ mod tests {
     fn open_workspace_reveals_sidebar_view() {
         let host = setup_workspace_host();
         let mut plugin = WorkspacePlugin::default();
-        plugin.run_command("open-workspace", &host.invocation(), None).unwrap();
+        plugin
+            .run_command("open-workspace", &host.invocation(), None)
+            .unwrap();
         assert_eq!(host.revealed_views(), vec![VIEW_ID]);
         assert_eq!(host.refreshed_views(), vec![VIEW_ID]);
     }
@@ -2338,12 +2913,18 @@ mod tests {
         assert!(html.contains("2 projects"));
         assert!(html.contains(">app-a</span>"));
         assert!(html.contains(">app-b</span>"));
-        assert!(!html.contains(">Current</span>"));
+        assert_eq!(html.matches("class=\"workspace-row selected\"").count(), 1);
+        assert_eq!(html.matches("aria-current=\"true\"").count(), 1);
+        assert_eq!(html.matches(">Current</span>").count(), 1);
         assert!(!html.contains(">In Project</span>"));
 
         // Collapsing root hides children and marks root expanded = false; expanding restores them.
         plugin
-            .handle(VIEW_ID, ViewEvent::Collapse("root:/Users/alice/workspaces/team".into()), &host.invocation())
+            .handle(
+                VIEW_ID,
+                ViewEvent::Collapse("root:/Users/alice/workspaces/team".into()),
+                &host.invocation(),
+            )
             .unwrap();
         let collapsed_view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
         let collapsed_html = view_html(&collapsed_view);
@@ -2351,7 +2932,11 @@ mod tests {
         assert!(!collapsed_html.contains("class=\"project-row\""));
 
         plugin
-            .handle(VIEW_ID, ViewEvent::Expand("root:/Users/alice/workspaces/team".into()), &host.invocation())
+            .handle(
+                VIEW_ID,
+                ViewEvent::Expand("root:/Users/alice/workspaces/team".into()),
+                &host.invocation(),
+            )
             .unwrap();
         let expanded_view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
         let expanded_html = view_html(&expanded_view);
@@ -2388,8 +2973,134 @@ mod tests {
         assert!(html.contains("root:/Users/alice/workspaces/team"));
         assert!(html.contains("root:/Users/alice/workspaces/team-two"));
         assert!(html.contains("1 project"));
-        let managed_key = workspace_item_key("managed", "/Users/alice/workspaces/team", "/Users/alice/projects/app-a");
+        let managed_key = workspace_item_key(
+            "managed",
+            "/Users/alice/workspaces/team",
+            "/Users/alice/projects/app-a",
+        );
         assert!(html.contains(&workspace_html::escape(&managed_key)));
+    }
+
+    #[test]
+    fn selected_workspace_render_defaults_to_first_sorted_choice() {
+        let host = setup_managed_workspace_host();
+        host.add_external_file(
+            "/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        let mut plugin = WorkspacePlugin::default();
+
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let html = view_html(&view);
+
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
+        assert_eq!(html.matches("class=\"workspace-row selected\"").count(), 1);
+        assert_eq!(html.matches("aria-current=\"true\"").count(), 1);
+        assert_eq!(html.matches(">Current</span>").count(), 1);
+        assert!(html.contains(
+            "class=\"workspace-row selected\" data-key=\"root:/Users/alice/workspaces/team\""
+        ));
+        assert!(html.contains(
+            "class=\"workspace-row\" data-key=\"root:/Users/alice/workspaces/team-two\""
+        ));
+    }
+
+    #[test]
+    fn selected_workspace_render_prefers_active_container() {
+        let host = setup_managed_workspace_host();
+        host.set_project_root(Some("/Users/alice/workspaces/team-two"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        let process_count = Rc::new(RefCell::new(0));
+        let process_ref = Rc::clone(&process_count);
+        host.on_process("sh", move |_, _| {
+            *process_ref.borrow_mut() += 1;
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/workspaces/team-two\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let html = view_html(&view);
+
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+        assert!(html.contains(
+            "class=\"workspace-row selected\" data-key=\"root:/Users/alice/workspaces/team-two\""
+        ));
+        assert!(
+            html.contains("class=\"workspace-row\" data-key=\"root:/Users/alice/workspaces/team\"")
+        );
+        assert_eq!(*process_count.borrow(), 1);
+
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        assert_eq!(*process_count.borrow(), 1);
+    }
+
+    #[test]
+    fn selected_workspace_render_caches_projection_by_choice() {
+        let host = setup_managed_workspace_host();
+        let process_args: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let process_ref = Rc::clone(&process_args);
+        host.on_process("sh", move |args, _| {
+            process_ref.borrow_mut().push(args.to_vec());
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+
+        assert_eq!(process_args.borrow().len(), 1);
+        assert_eq!(process_args.borrow()[0][3], "");
+        assert_eq!(process_args.borrow()[0][4], "/Users/alice/workspaces/team");
+        assert_eq!(
+            &process_args.borrow()[0][5..],
+            &["app-a".to_owned(), "/Users/alice/projects/app-a".to_owned(),]
+        );
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
+        assert_eq!(
+            read_terminal_start_directory(&settings).as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
+
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        assert_eq!(process_args.borrow().len(), 1);
+
+        host.add_external_file(
+            "/Users/alice/workspaces/team/.openidea/workspace.json",
+            r#"{"version":1,"name":"team","projects":["/Users/alice/projects/app-a","/Users/alice/projects/app-b"]}"#,
+        );
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+
+        assert_eq!(process_args.borrow().len(), 2);
+        assert_eq!(
+            &process_args.borrow()[1][5..],
+            &[
+                "app-a".to_owned(),
+                "/Users/alice/projects/app-a".to_owned(),
+                "app-b".to_owned(),
+                "/Users/alice/projects/app-b".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -2438,9 +3149,14 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        let added = plugin.run_command("add-project", &host.invocation(), None).unwrap();
+        let added = plugin
+            .run_command("add-project", &host.invocation(), None)
+            .unwrap();
         assert_eq!(added.as_deref(), Some("/Users/alice/other/extra-lib"));
-        assert_eq!(*attached.borrow(), vec![Some("/Users/alice/other/extra-lib".into())]);
+        assert_eq!(
+            *attached.borrow(),
+            vec![Some("/Users/alice/other/extra-lib".into())]
+        );
     }
 
     #[test]
@@ -2456,9 +3172,14 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        let count = plugin.run_command("attach-all", &host.invocation(), None).unwrap();
+        let count = plugin
+            .run_command("attach-all", &host.invocation(), None)
+            .unwrap();
         assert_eq!(count.as_deref(), Some("1"));
-        assert_eq!(*attached.borrow(), vec![Some("/Users/alice/projects/app-b".into())]);
+        assert_eq!(
+            *attached.borrow(),
+            vec![Some("/Users/alice/projects/app-b".into())]
+        );
     }
 
     #[test]
@@ -2479,14 +3200,22 @@ mod tests {
 
             let mut plugin = WorkspacePlugin::default();
             plugin
-                .run_command("view-detach-project", &host.invocation(), Some("mounted:/Users/alice/projects/app-b"))
+                .run_command(
+                    "view-detach-project",
+                    &host.invocation(),
+                    Some("mounted:/Users/alice/projects/app-b"),
+                )
                 .unwrap();
-            assert_eq!(*detached.borrow(), vec![Some("/Users/alice/projects/app-b".into())]);
+            assert_eq!(
+                *detached.borrow(),
+                vec![Some("/Users/alice/projects/app-b".into())]
+            );
         }
 
         // Container mode -> workspace.removeProject
         {
-            let host = MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
+            let host =
+                MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
             host.set_project_root(Some("/Users/alice/projects"));
             host.add_file(
                 WORKSPACE_FILE,
@@ -2501,9 +3230,16 @@ mod tests {
 
             let mut plugin = WorkspacePlugin::default();
             plugin
-                .run_command("view-detach-project", &host.invocation(), Some("mounted:/Users/alice/projects/app-a"))
+                .run_command(
+                    "view-detach-project",
+                    &host.invocation(),
+                    Some("mounted:/Users/alice/projects/app-a"),
+                )
                 .unwrap();
-            assert_eq!(*removed.borrow(), vec![Some("/Users/alice/projects/app-a".into())]);
+            assert_eq!(
+                *removed.borrow(),
+                vec![Some("/Users/alice/projects/app-a".into())]
+            );
         }
     }
 
@@ -2521,7 +3257,10 @@ mod tests {
                 .run_command("open-native-workspace", &host.invocation(), None)
                 .unwrap();
             assert_eq!(res.as_deref(), Some("/Users/alice/projects"));
-            assert_eq!(host.opened_projects(), vec![("/Users/alice/projects".into(), false)]);
+            assert_eq!(
+                host.opened_projects(),
+                vec![("/Users/alice/projects".into(), false)]
+            );
         }
 
         // When no container exists -> picker chooses "create" -> runs workspace.create
@@ -2544,7 +3283,8 @@ mod tests {
 
         // When already inside container workspace -> runs workspace.manage
         {
-            let host = MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
+            let host =
+                MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
             host.set_project_root(Some("/Users/alice/projects"));
             host.add_file(
                 WORKSPACE_FILE,
@@ -2587,17 +3327,25 @@ mod tests {
 
     #[test]
     fn open_terminal_fallback_notifies_only_once() {
-        let host = MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
         host.set_project_root(Some("/Users/alice/projects/app-a"));
         host.on_command("terminal.openAt", |_| Ok(None));
 
         let mut plugin = WorkspacePlugin::default();
-        plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
-        plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+        plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
+        plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
 
         assert_eq!(host.notifications().len(), 1);
         assert!(host.notifications()[0].body.contains(".openidea-workspace"));
-        assert_eq!(host.storage().get(FALLBACK_HINT_KEY).map(String::as_str), Some("1"));
+        assert_eq!(
+            host.storage().get(FALLBACK_HINT_KEY).map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]
@@ -2606,10 +3354,330 @@ mod tests {
         host.set_project_root(Some("/Users/alice/projects/app-a"));
 
         let mut plugin = WorkspacePlugin::default();
-        plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+        plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
 
         assert_eq!(host.notifications().len(), 1);
         assert!(host.notifications()[0].body.contains("ide.commands"));
+    }
+
+    #[test]
+    fn selected_workspace_open_terminal_routes_all_root_entries() {
+        let host = setup_managed_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.add_external_file(
+            "/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        host.on_process("sh", |args, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let opened: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_ref = Rc::clone(&opened);
+        host.on_command("terminal.openAt", move |arg| {
+            opened_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"action":"toggle","key":"root:/Users/alice/workspaces/team-two"}"#.into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+
+        let opened_root = plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(
+            opened_root.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+        assert_eq!(
+            opened.borrow().last(),
+            Some(&Some("/Users/alice/workspaces/team-two".into()))
+        );
+        assert_eq!(
+            host.invocation().project().unwrap().root().unwrap(),
+            "/Users/alice/projects/app-a"
+        );
+        assert!(host.opened_projects().is_empty());
+
+        let refresh_count = host.refreshed_views().len();
+        let opened_root = plugin
+            .run_command(
+                "view-open-terminal",
+                &host.invocation(),
+                Some("root:/Users/alice/workspaces/team"),
+            )
+            .unwrap();
+        assert_eq!(opened_root.as_deref(), Some("/Users/alice/workspaces/team"));
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
+        assert_eq!(&host.refreshed_views()[refresh_count..], &[VIEW_ID]);
+        assert_eq!(
+            opened.borrow().last(),
+            Some(&Some("/Users/alice/workspaces/team".into()))
+        );
+
+        let terminal_count = opened.borrow().len();
+        let refresh_count = host.refreshed_views().len();
+        let invalid = plugin
+            .run_command(
+                "view-open-terminal",
+                &host.invocation(),
+                Some("root:/Users/alice/workspaces/missing"),
+            )
+            .unwrap();
+        assert_eq!(invalid, None);
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
+        assert_eq!(opened.borrow().len(), terminal_count);
+        assert_eq!(host.refreshed_views().len(), refresh_count);
+        assert!(host.opened_projects().is_empty());
+    }
+
+    #[test]
+    fn selected_workspace_project_terminal_uses_selected_root_item() {
+        let host = setup_managed_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.add_external_file(
+            "/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        host.on_process("sh", |args, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let opened: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_ref = Rc::clone(&opened);
+        host.on_command("terminal.openAt", move |arg| {
+            opened_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"action":"toggle","key":"root:/Users/alice/workspaces/team-two"}"#.into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        let project = host.invocation().project().unwrap();
+        let project_root = project.root().unwrap();
+        let native = read_native_mode(&project, &project_root);
+        let resolved = plugin.resolve_workspace(&project_root, &native, &Settings::load());
+
+        let item = plugin.project_terminal_root_item(&project_root, &native, &resolved);
+        assert_eq!(item.key, "__workspace_root__");
+        assert_eq!(item.label, "team-two (workspace root)");
+        assert_eq!(
+            item.description.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+
+        host.answer_next_prompt(Some(&["__workspace_root__"]));
+        let opened_root = plugin
+            .run_command("project-terminal", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(
+            opened_root.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+        assert_eq!(
+            *opened.borrow(),
+            vec![Some("/Users/alice/workspaces/team-two".into())]
+        );
+        assert!(host.opened_projects().is_empty());
+    }
+
+    #[test]
+    fn selected_workspace_empty_workspace_syncs_zero_links_and_opens_root() {
+        let host = setup_managed_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.add_external_file(
+            "/Users/alice/workspaces/team/.openidea/workspace.json",
+            r#"{"version":1,"name":"team","projects":[]}"#,
+        );
+        let process_args: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let process_ref = Rc::clone(&process_args);
+        host.on_process("sh", move |args, _| {
+            process_ref.borrow_mut().push(args.to_vec());
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/workspaces/team\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let opened: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_ref = Rc::clone(&opened);
+        host.on_command("terminal.openAt", move |arg| {
+            opened_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        let opened_root = plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
+
+        assert_eq!(opened_root.as_deref(), Some("/Users/alice/workspaces/team"));
+        assert_eq!(
+            *opened.borrow(),
+            vec![Some("/Users/alice/workspaces/team".into())]
+        );
+        let calls = process_args.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 5);
+        assert_eq!(calls[0][3], "");
+        assert_eq!(calls[0][4], "/Users/alice/workspaces/team");
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
+        assert_eq!(
+            read_terminal_start_directory(&settings).as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
+    }
+
+    #[test]
+    fn selected_workspace_windows_noncurrent_uses_direct_projection() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:C:/Users/alice",
+            "process:powershell",
+            "storage",
+        ]);
+        host.set_project_root(Some("C:/Users/alice/projects/app-a"));
+        host.set_setting("isolatedWorkspaceDir", r#""C:/Users/alice/workspaces""#);
+        host.add_external_file(
+            "C:/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["D:/repos/app-b"]}"#,
+        );
+        let powershell_stdin: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let stdin_ref = Rc::clone(&powershell_stdin);
+        host.on_process("powershell", move |_, stdin| {
+            stdin_ref
+                .borrow_mut()
+                .push(stdin.unwrap_or_default().to_owned());
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "C:/Users/alice/workspaces/team-two\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let opened: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_ref = Rc::clone(&opened);
+        host.on_command("terminal.openAt", move |arg| {
+            opened_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        let opened_root = plugin
+            .run_command(
+                "view-open-terminal",
+                &host.invocation(),
+                Some("root:C:/Users/alice/workspaces/team-two"),
+            )
+            .unwrap();
+
+        assert_eq!(
+            opened_root.as_deref(),
+            Some("C:/Users/alice/workspaces/team-two")
+        );
+        assert_eq!(
+            *opened.borrow(),
+            vec![Some("C:/Users/alice/workspaces/team-two".into())]
+        );
+        let calls = powershell_stdin.borrow();
+        assert_eq!(calls.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&calls[0]).unwrap();
+        assert_eq!(payload["ws_root"], "");
+        assert_eq!(payload["iso_dir"], "C:/Users/alice/workspaces/team-two");
+        assert_eq!(payload["workspace_json"], "");
+        assert_eq!(payload["links"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["links"][0]["name"], "app-b");
+        assert_eq!(payload["links"][0]["target"], "D:/repos/app-b");
+        assert!(host.opened_projects().is_empty());
+    }
+
+    #[test]
+    fn selected_workspace_explicit_root_refreshes_when_terminal_permission_is_denied() {
+        let host = setup_managed_workspace_host();
+        host.add_external_file(
+            "/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        host.on_process("sh", |args, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        let opened = plugin
+            .run_command(
+                "view-open-terminal",
+                &host.invocation(),
+                Some("root:/Users/alice/workspaces/team-two"),
+            )
+            .unwrap();
+
+        assert_eq!(opened, None);
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+        assert_eq!(host.refreshed_views(), vec![VIEW_ID]);
+        assert!(
+            host.notifications()
+                .iter()
+                .any(|notification| notification.body.contains("ide.commands"))
+        );
+        assert!(host.opened_projects().is_empty());
     }
 
     #[test]
@@ -2624,7 +3692,30 @@ mod tests {
             .unwrap();
 
         assert_eq!(out.as_deref(), Some("/Users/alice/projects/app-b"));
-        assert_eq!(host.opened_projects(), vec![("/Users/alice/projects/app-b".into(), true)]);
+        assert_eq!(
+            host.opened_projects(),
+            vec![("/Users/alice/projects/app-b".into(), true)]
+        );
+    }
+
+    #[test]
+    fn view_open_project_decodes_managed_project_path() {
+        let host = MockHost::install();
+        let mut plugin = WorkspacePlugin::default();
+
+        let opened = plugin
+            .run_command(
+                "view-open-project",
+                &host.invocation(),
+                Some(r#"managed:["/Users/alice/workspaces/team","/Users/alice/projects/app-a"]"#),
+            )
+            .unwrap();
+
+        assert_eq!(opened.as_deref(), Some("/Users/alice/projects/app-a"));
+        assert_eq!(
+            host.opened_projects(),
+            vec![("/Users/alice/projects/app-a".into(), false)]
+        );
     }
 
     #[test]
@@ -2645,10 +3736,14 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        plugin.run_command("git-status", &host.invocation(), None).unwrap();
+        plugin
+            .run_command("git-status", &host.invocation(), None)
+            .unwrap();
 
         let output = host.output();
-        let text = output.get(OUTPUT_CHANNEL).expect("Workspace output channel");
+        let text = output
+            .get(OUTPUT_CHANNEL)
+            .expect("Workspace output channel");
         assert!(text.contains("app-a"));
         assert!(text.contains("app-b"));
         assert!(text.contains("+1"));
@@ -2674,10 +3769,14 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        plugin.run_command("git-pull", &host.invocation(), None).unwrap();
+        plugin
+            .run_command("git-pull", &host.invocation(), None)
+            .unwrap();
 
         let output = host.output();
-        let text = output.get(OUTPUT_CHANNEL).expect("Workspace output channel");
+        let text = output
+            .get(OUTPUT_CHANNEL)
+            .expect("Workspace output channel");
         assert!(text.contains("0 updated, 2 up to date, 0 failed"));
     }
 
@@ -2685,10 +3784,14 @@ mod tests {
     fn show_info_outputs_workspace_summary() {
         let host = setup_workspace_host();
         let mut plugin = WorkspacePlugin::default();
-        plugin.run_command("show-info", &host.invocation(), None).unwrap();
+        plugin
+            .run_command("show-info", &host.invocation(), None)
+            .unwrap();
 
         let output = host.output();
-        let text = output.get(OUTPUT_CHANNEL).expect("Workspace output channel");
+        let text = output
+            .get(OUTPUT_CHANNEL)
+            .expect("Workspace output channel");
         assert!(text.contains("Workspace root : /Users/alice/projects"));
         assert!(text.contains("marker file"));
         assert!(text.contains("* app-a"));
@@ -2749,16 +3852,27 @@ mod tests {
         // Positional args after `_`: <ws_root> <iso_dir> "blog" <blog_path> "skillset" <skillset_path>
         assert_eq!(recorded[0][3], "/Users/alice/projects");
         assert_eq!(recorded[0][4], "~/.openidea/workspaces/taurusdb");
-        assert_eq!(&recorded[0][5..], &[
-            "blog".to_owned(),
-            "/Users/alice/projects/blog".to_owned(),
-            "skillset".to_owned(),
-            "/Users/alice/projects/skillset".to_owned(),
-        ]);
+        assert_eq!(
+            &recorded[0][5..],
+            &[
+                "blog".to_owned(),
+                "/Users/alice/projects/blog".to_owned(),
+                "skillset".to_owned(),
+                "/Users/alice/projects/skillset".to_owned(),
+            ]
+        );
 
         // Also synced [terminal] startDirectory in .openidea/settings.toml so built-in Terminal opens there too.
-        let settings_text = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
-        assert!(settings_text.contains("startDirectory = \"/Users/alice/.openidea/workspaces/taurusdb\""));
+        let settings_text = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
+        assert!(
+            settings_text
+                .contains("startDirectory = \"/Users/alice/.openidea/workspaces/taurusdb\"")
+        );
     }
 
     #[test]
@@ -2824,20 +3938,378 @@ mod tests {
         let created = plugin
             .run_command("create-workspace", &host.invocation(), None)
             .unwrap();
-        assert_eq!(created.as_deref(), Some("/Users/alice/.openidea/workspaces/taurus"));
+        assert_eq!(
+            created.as_deref(),
+            Some("/Users/alice/.openidea/workspaces/taurus")
+        );
         assert!(host.opened_projects().is_empty());
         assert_eq!(host.refreshed_views(), vec![VIEW_ID]);
         assert_eq!(host.revealed_views(), vec![VIEW_ID]);
-        let json = captured_stdin.borrow().clone().expect("workspace.json stdin");
+        let json = captured_stdin
+            .borrow()
+            .clone()
+            .expect("workspace.json stdin");
         assert!(json.contains("\"name\": \"taurus\""));
         let manifest: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(manifest["projects"].as_array().unwrap().len(), 0);
     }
 
     #[test]
+    fn selected_workspace_toggle_selects_and_preserves_expansion() {
+        let host = setup_managed_workspace_host();
+        host.add_external_file(
+            "/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        let process_args: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let process_ref = Rc::clone(&process_args);
+        host.on_process("sh", move |args, _| {
+            process_ref.borrow_mut().push(args.to_vec());
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let opened_terminals: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let terminal_ref = Rc::clone(&opened_terminals);
+        host.on_command("terminal.openAt", move |arg| {
+            terminal_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+        let mut plugin = WorkspacePlugin::default();
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        process_args.borrow_mut().clear();
+        let message = r#"{"action":"toggle","key":"root:/Users/alice/workspaces/team-two"}"#;
+
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(message.into()),
+                &host.invocation(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+        assert!(
+            plugin
+                .collapsed
+                .contains("root:/Users/alice/workspaces/team-two")
+        );
+        assert_eq!(process_args.borrow().len(), 1);
+        assert_eq!(process_args.borrow()[0][3], "");
+        assert_eq!(
+            process_args.borrow()[0][4],
+            "/Users/alice/workspaces/team-two"
+        );
+        assert_eq!(
+            &process_args.borrow()[0][5..],
+            &["app-b".to_owned(), "/Users/alice/projects/app-b".to_owned(),]
+        );
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
+        assert_eq!(
+            read_terminal_start_directory(&settings).as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+        assert!(opened_terminals.borrow().is_empty());
+        assert!(host.opened_projects().is_empty());
+
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(message.into()),
+                &host.invocation(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+        assert!(
+            plugin
+                .expanded
+                .contains("root:/Users/alice/workspaces/team-two")
+        );
+        assert_eq!(process_args.borrow().len(), 1);
+        assert!(opened_terminals.borrow().is_empty());
+        assert!(host.opened_projects().is_empty());
+
+        for event in [
+            Event::EditorFocused(None),
+            Event::Other {
+                kind: "settings-changed".into(),
+                data: "[]".into(),
+            },
+        ] {
+            plugin.handle_events(&[event], &host.invocation());
+            assert_eq!(process_args.borrow().len(), 1);
+            let settings = host
+                .invocation()
+                .project()
+                .unwrap()
+                .read_file(SETTINGS_FILE)
+                .unwrap();
+            assert_eq!(
+                read_terminal_start_directory(&settings).as_deref(),
+                Some("/Users/alice/workspaces/team-two")
+            );
+        }
+    }
+
+    #[test]
+    fn selected_workspace_active_commands_preserve_terminal_directory() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "events",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.set_project_root(Some("/Users/alice/projects"));
+        host.set_setting("isolatedWorkspaceDir", r#""/Users/alice/workspaces""#);
+        host.set_setting("autoSwitchNamedWorkspace", "false");
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"active","projects":["/Users/alice/projects/app-a"]}"#,
+        );
+        host.add_external_file("/Users/alice/projects/app-a/Cargo.toml", "[package]");
+        host.add_external_file(
+            "/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        host.on_process("sh", |args, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"action":"toggle","key":"root:/Users/alice/workspaces/team-two"}"#.into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(host.process_runs().len(), 1);
+        assert!(host.opened_projects().is_empty());
+
+        let assert_selected_directory = || {
+            let settings = host
+                .invocation()
+                .project()
+                .unwrap()
+                .read_file(SETTINGS_FILE)
+                .unwrap();
+            assert_eq!(
+                read_terminal_start_directory(&settings).as_deref(),
+                Some("/Users/alice/workspaces/team-two")
+            );
+        };
+        assert_selected_directory();
+
+        plugin.handle_events(&[Event::EditorFocused(None)], &host.invocation());
+        assert_eq!(host.process_runs().len(), 2);
+        assert_selected_directory();
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".into(),
+                data: "[]".into(),
+            }],
+            &host.invocation(),
+        );
+        assert_eq!(host.process_runs().len(), 2);
+        assert_selected_directory();
+
+        let synced = plugin
+            .run_command("sync-links", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(synced.as_deref(), Some("/Users/alice/workspaces/active"));
+        assert_eq!(host.process_runs().len(), 3);
+        assert_selected_directory();
+
+        let switched = plugin
+            .run_command("switch-named-workspace", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(switched.as_deref(), Some("/Users/alice/workspaces/active"));
+        assert_eq!(host.process_runs().len(), 4);
+        assert_eq!(
+            host.opened_projects(),
+            vec![("/Users/alice/workspaces/active".into(), false)]
+        );
+        assert_selected_directory();
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+    }
+
+    #[test]
+    fn selected_workspace_delete_clears_then_falls_back() {
+        let host = setup_managed_workspace_host();
+        host.add_external_file(
+            "/Users/alice/workspaces/team-two/.openidea/workspace.json",
+            r#"{"version":1,"name":"team-two","projects":["/Users/alice/projects/app-b"]}"#,
+        );
+        host.on_process("sh", |args, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: if args.len() > 4 {
+                    format!("{}\n", args[4])
+                } else {
+                    String::new()
+                },
+                stderr: String::new(),
+            })
+        });
+        host.answer_next_prompt(Some(&["ok"]));
+        let mut plugin = WorkspacePlugin::default();
+        plugin.selected_workspace = Some("/Users/alice/workspaces/team".into());
+        let key = path_key("/Users/alice/workspaces/team");
+        plugin
+            .synced_fingerprints
+            .insert(key.clone(), "stale".into());
+        plugin.sync_states.insert(
+            key.clone(),
+            SyncState::Synced("/Users/alice/workspaces/team".into()),
+        );
+
+        let deleted = plugin
+            .run_command(
+                "delete-workspace",
+                &host.invocation(),
+                Some("root:/Users/alice/workspaces/team"),
+            )
+            .unwrap();
+        assert_eq!(deleted.as_deref(), Some("/Users/alice/workspaces/team"));
+        assert_eq!(plugin.selected_workspace, None);
+        assert!(!plugin.synced_fingerprints.contains_key(&key));
+        assert!(!plugin.sync_states.contains_key(&key));
+
+        host.add_external_file("/Users/alice/workspaces/team/.openidea/workspace.json", "");
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team-two")
+        );
+    }
+
+    #[test]
+    fn selected_workspace_delete_failure_or_cancel_preserves_selection() {
+        {
+            let host = setup_managed_workspace_host();
+            host.on_process("sh", |_, _| {
+                Ok(ProcessOutput {
+                    status: Some(2),
+                    stdout: String::new(),
+                    stderr: "permission denied".into(),
+                })
+            });
+            host.answer_next_prompt(Some(&["ok"]));
+            let mut plugin = WorkspacePlugin::default();
+            plugin.selected_workspace = Some("/Users/alice/workspaces/team".into());
+
+            plugin
+                .run_command(
+                    "delete-workspace",
+                    &host.invocation(),
+                    Some("root:/Users/alice/workspaces/team"),
+                )
+                .unwrap_err();
+            assert_eq!(
+                plugin.selected_workspace.as_deref(),
+                Some("/Users/alice/workspaces/team")
+            );
+        }
+        {
+            let host = setup_managed_workspace_host();
+            host.answer_next_prompt(None);
+            let mut plugin = WorkspacePlugin::default();
+            plugin.selected_workspace = Some("/Users/alice/workspaces/team".into());
+
+            let deleted = plugin
+                .run_command(
+                    "delete-workspace",
+                    &host.invocation(),
+                    Some("root:/Users/alice/workspaces/team"),
+                )
+                .unwrap();
+            assert_eq!(deleted, None);
+            assert_eq!(
+                plugin.selected_workspace.as_deref(),
+                Some("/Users/alice/workspaces/team")
+            );
+        }
+    }
+
+    #[test]
+    fn selected_workspace_last_manifest_disappearance_clears_managed_setting() {
+        let host = setup_managed_workspace_host();
+        host.on_process("sh", |args, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        assert_eq!(
+            plugin.selected_workspace.as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
+        assert_eq!(
+            read_terminal_start_directory(&settings).as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
+
+        host.add_external_file("/Users/alice/workspaces/team/.openidea/workspace.json", "");
+        plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+
+        assert_eq!(plugin.selected_workspace, None);
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
+        assert_eq!(read_terminal_start_directory(&settings), None);
+    }
+
+    #[test]
     fn many_projects_default_to_collapsed_and_remember_manual_toggles() {
         let host = setup_managed_workspace_host();
-        let mut members = vec!["/Users/alice/projects/app-a".to_owned(), "/Users/alice/projects/app-b".to_owned()];
+        host.on_process("sh", |args, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\n", args[4]),
+                stderr: String::new(),
+            })
+        });
+        let mut members = vec![
+            "/Users/alice/projects/app-a".to_owned(),
+            "/Users/alice/projects/app-b".to_owned(),
+        ];
         for index in 0..13 {
             let path = format!("/Users/alice/projects/project-{index}");
             host.add_external_file(&format!("{path}/Cargo.toml"), "[package]");
@@ -2856,12 +4328,25 @@ mod tests {
         assert!(!html.contains("class=\"project-row\""));
 
         let message = format!(r#"{{"action":"toggle","key":"{key}"}}"#);
-        plugin.handle(VIEW_ID, ViewEvent::Message(message.clone()), &host.invocation()).unwrap();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(message.clone()),
+                &host.invocation(),
+            )
+            .unwrap();
         assert!(plugin.expanded.contains(key));
         let expanded = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
-        assert_eq!(view_html(&expanded).matches("class=\"project-row\"").count(), 15);
+        assert_eq!(
+            view_html(&expanded)
+                .matches("class=\"project-row\"")
+                .count(),
+            15
+        );
 
-        plugin.handle(VIEW_ID, ViewEvent::Message(message), &host.invocation()).unwrap();
+        plugin
+            .handle(VIEW_ID, ViewEvent::Message(message), &host.invocation())
+            .unwrap();
         assert!(plugin.collapsed.contains(key));
         let collapsed = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
         assert!(!view_html(&collapsed).contains("class=\"project-row\""));
@@ -2915,12 +4400,55 @@ mod tests {
     }
 
     #[test]
+    fn add_managed_project_resolves_tilde_workspace_root_for_directory_picker() {
+        let host = setup_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.set_project_root(Some("~/.openidea/workspaces/taurus"));
+        host.add_file(
+            WORKSPACE_FILE,
+            r#"{"version":1,"name":"taurus","projects":[]}"#,
+        );
+        host.answer_next_prompt(Some(&["/Users/alice/projects/app-b"]));
+        host.on_process("sh", |args, _| {
+            let stdout = if args.len() == 2 && args[0] == "-c" {
+                "/Users/alice\n"
+            } else {
+                "/Users/alice/.openidea/workspaces/taurus\n"
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        let added = plugin
+            .run_command(
+                "add-managed-project",
+                &host.invocation(),
+                Some("root:~/.openidea/workspaces/taurus"),
+            )
+            .unwrap();
+
+        assert_eq!(added.as_deref(), Some("/Users/alice/projects/app-b"));
+    }
+
+    #[test]
     fn managed_project_add_and_remove_update_selected_workspace() {
         let host = setup_managed_workspace_host();
         let writes: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let writes_ref = Rc::clone(&writes);
         host.on_process("sh", move |_, stdin| {
-            writes_ref.borrow_mut().push(stdin.unwrap_or_default().to_owned());
+            writes_ref
+                .borrow_mut()
+                .push(stdin.unwrap_or_default().to_owned());
             Ok(ProcessOutput {
                 status: Some(0),
                 stdout: "/Users/alice/workspaces/team\n".into(),
@@ -2931,7 +4459,9 @@ mod tests {
 
         host.answer_next_prompt(Some(&["/Users/alice/workspaces/team"]));
         host.answer_next_prompt(Some(&["/Users/alice/projects/app-b"]));
-        let added = plugin.run_command("add-managed-project", &host.invocation(), None).unwrap();
+        let added = plugin
+            .run_command("add-managed-project", &host.invocation(), None)
+            .unwrap();
         assert_eq!(added.as_deref(), Some("/Users/alice/projects/app-b"));
         assert!(writes.borrow()[0].contains("/Users/alice/projects/app-b"));
 
@@ -2941,7 +4471,9 @@ mod tests {
         );
         host.answer_next_prompt(Some(&["/Users/alice/workspaces/team"]));
         host.answer_next_prompt(Some(&["/Users/alice/projects/app-b"]));
-        let removed = plugin.run_command("remove-managed-project", &host.invocation(), None).unwrap();
+        let removed = plugin
+            .run_command("remove-managed-project", &host.invocation(), None)
+            .unwrap();
         assert_eq!(removed.as_deref(), Some("/Users/alice/projects/app-b"));
         let writes = writes.borrow();
         assert!(writes[1].contains("/Users/alice/projects/app-a"));
@@ -2973,6 +4505,77 @@ mod tests {
     }
 
     #[test]
+    fn managed_remove_hides_unlisted_discovered_projects() {
+        let host = setup_managed_workspace_host();
+        host.set_project_root(Some("/Users/alice/workspaces/team"));
+        let manifest =
+            r#"{"version":1,"name":"team","projects":["/Users/alice/workspaces/team/app-a"]}"#;
+        host.add_file(WORKSPACE_FILE, manifest);
+        host.add_external_file(
+            "/Users/alice/workspaces/team/.openidea/workspace.json",
+            manifest,
+        );
+        host.add_external_file("/Users/alice/workspaces/team/app-a/Cargo.toml", "[package]");
+        host.add_external_file("/Users/alice/workspaces/team/app-b/Cargo.toml", "[package]");
+        host.on_process("sh", |_, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/workspaces/team\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let html = view_html(&view);
+
+        assert!(html.contains(">app-a</span>"));
+        assert!(
+            !html.contains(">app-b</span>"),
+            "unlisted discovered project leaked into managed view"
+        );
+    }
+
+    #[test]
+    fn managed_remove_clears_added_state() {
+        let host = setup_managed_workspace_host();
+        host.add_external_file(
+            "/Users/alice/workspaces/team/.openidea/workspace.json",
+            r#"{"version":1,"name":"team","projects":["/Users/alice/projects/app-a","/Users/alice/projects/app-b"]}"#,
+        );
+        state::add_project(
+            "/Users/alice/workspaces/team",
+            "/Users/alice/projects/app-b",
+        );
+        host.on_process("sh", |_, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "/Users/alice/workspaces/team\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = WorkspacePlugin::default();
+
+        plugin
+            .run_command(
+                "view-remove-managed-project",
+                &host.invocation(),
+                Some(&workspace_item_key(
+                    "managed",
+                    "/Users/alice/workspaces/team",
+                    "/Users/alice/projects/app-b",
+                )),
+            )
+            .unwrap();
+
+        assert!(
+            !state::get_added_projects("/Users/alice/workspaces/team")
+                .iter()
+                .any(|path| paths_equal(path, "/Users/alice/projects/app-b"))
+        );
+    }
+
+    #[test]
     fn context_menu_removes_project_from_owning_workspace() {
         let host = setup_managed_workspace_host();
         host.add_external_file(
@@ -2995,12 +4598,19 @@ mod tests {
             .run_command(
                 "view-remove-managed-project",
                 &host.invocation(),
-                Some(&workspace_item_key("managed", "/Users/alice/workspaces/team", "/Users/alice/projects/app-b")),
+                Some(&workspace_item_key(
+                    "managed",
+                    "/Users/alice/workspaces/team",
+                    "/Users/alice/projects/app-b",
+                )),
             )
             .unwrap();
 
         assert_eq!(removed.as_deref(), Some("/Users/alice/projects/app-b"));
-        let json = captured_stdin.borrow().clone().expect("workspace.json stdin");
+        let json = captured_stdin
+            .borrow()
+            .clone()
+            .expect("workspace.json stdin");
         assert!(json.contains("/Users/alice/projects/app-a"));
         assert!(!json.contains("/Users/alice/projects/app-b"));
     }
@@ -3028,7 +4638,10 @@ mod tests {
                 Some("root:/Users/alice/workspaces/team"),
             )
             .unwrap();
-        assert_eq!(deleted_root.as_deref(), Some("/Users/alice/workspaces/team"));
+        assert_eq!(
+            deleted_root.as_deref(),
+            Some("/Users/alice/workspaces/team")
+        );
         let calls = deleted.borrow();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0][3], "/Users/alice/workspaces/team");
@@ -3087,9 +4700,16 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        plugin.activate(&host.context("youweichen.workspace")).unwrap();
+        plugin
+            .activate(&host.context("youweichen.workspace"))
+            .unwrap();
 
-        let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
         assert!(settings.contains("startDirectory = \"/Users/alice/.openidea/workspaces/taurus\""));
         assert_eq!(host.process_runs().len(), 1);
 
@@ -3132,10 +4752,16 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        let dir = plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+        let dir = plugin
+            .run_command("open-terminal", &host.invocation(), None)
+            .unwrap();
         assert_eq!(dir.as_deref(), Some("/Users/alice/projects"));
         assert_eq!(*opened.borrow(), vec![Some("/Users/alice/projects".into())]);
-        assert!(host.notifications().iter().any(|n| n.body.contains("process:sh")));
+        assert!(
+            host.notifications()
+                .iter()
+                .any(|n| n.body.contains("process:sh"))
+        );
     }
 
     #[test]
@@ -3154,10 +4780,13 @@ mod tests {
             r#"{"version":1,"name":"测试工作区","projects":["D:\\repos\\api","D:/repos/web/"]}"#,
         );
 
-        let ps_calls: Rc<RefCell<Vec<(Vec<String>, Option<String>)>>> = Rc::new(RefCell::new(Vec::new()));
+        let ps_calls: Rc<RefCell<Vec<(Vec<String>, Option<String>)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let ps_ref = Rc::clone(&ps_calls);
         host.on_process("powershell", move |args, stdin| {
-            ps_ref.borrow_mut().push((args.to_vec(), stdin.map(str::to_owned)));
+            ps_ref
+                .borrow_mut()
+                .push((args.to_vec(), stdin.map(str::to_owned)));
             Ok(ProcessOutput {
                 status: Some(0),
                 stdout: "C:\\Users\\alice\\.openidea\\workspaces\\测试工作区\r\n".into(),
@@ -3192,7 +4821,12 @@ mod tests {
         assert_eq!(payload["links"][1]["name"], "web");
         assert_eq!(payload["links"][1]["target"], "D:/repos/web");
 
-        let settings_text = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        let settings_text = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
         assert_eq!(
             read_terminal_start_directory(&settings_text).as_deref(),
             Some(r"C:\Users\alice\.openidea\workspaces\测试工作区")
@@ -3218,7 +4852,9 @@ mod tests {
         let ps_stdins: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let stdin_ref = Rc::clone(&ps_stdins);
         host.on_process("powershell", move |_args, stdin| {
-            stdin_ref.borrow_mut().push(stdin.unwrap_or_default().to_owned());
+            stdin_ref
+                .borrow_mut()
+                .push(stdin.unwrap_or_default().to_owned());
             Ok(ProcessOutput {
                 status: Some(0),
                 stdout: "C:\\Users\\alice\\.openidea\\workspaces\\backend\r\n".into(),
@@ -3227,7 +4863,9 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        plugin.activate(&host.context("youweichen.workspace")).unwrap();
+        plugin
+            .activate(&host.context("youweichen.workspace"))
+            .unwrap();
 
         let payload: serde_json::Value = serde_json::from_str(&ps_stdins.borrow()[0]).unwrap();
         assert_eq!(payload["ws_root"], "");
@@ -3235,7 +4873,12 @@ mod tests {
         assert_eq!(payload["links"][0]["name"], "backend");
         assert_eq!(payload["links"][1]["name"], "frontend");
 
-        let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
         assert_eq!(
             read_terminal_start_directory(&settings).as_deref(),
             Some(r"C:\Users\alice\.openidea\workspaces\backend")
@@ -3253,7 +4896,12 @@ mod tests {
             })],
             &host.invocation(),
         );
-        let cleared = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        let cleared = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
         assert_eq!(read_terminal_start_directory(&cleared), None);
     }
 
@@ -3285,17 +4933,19 @@ mod tests {
             host.on_command("terminal.openAt", |_| Ok(None));
 
             let mut plugin = WorkspacePlugin::default();
-            let dir = plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
-            assert_eq!(dir.as_deref(), Some(r"C:\Users\alice\.openidea\workspaces\taurus"));
+            let dir = plugin
+                .run_command("open-terminal", &host.invocation(), None)
+                .unwrap();
+            assert_eq!(
+                dir.as_deref(),
+                Some(r"C:\Users\alice\.openidea\workspaces\taurus")
+            );
         }
 
         // Both powershell and sh denied -> notifies user to grant `process:powershell`
         {
-            let host = MockHost::install().with_capabilities(&[
-                "project.read",
-                "ide.commands",
-                "storage",
-            ]);
+            let host =
+                MockHost::install().with_capabilities(&["project.read", "ide.commands", "storage"]);
             host.set_project_root(Some(r"C:\Users\alice\workspace"));
             host.add_file(
                 WORKSPACE_FILE,
@@ -3304,9 +4954,15 @@ mod tests {
             host.on_command("terminal.openAt", |_| Ok(None));
 
             let mut plugin = WorkspacePlugin::default();
-            let dir = plugin.run_command("open-terminal", &host.invocation(), None).unwrap();
+            let dir = plugin
+                .run_command("open-terminal", &host.invocation(), None)
+                .unwrap();
             assert_eq!(dir.as_deref(), Some(r"C:\Users\alice\workspace"));
-            assert!(host.notifications().iter().any(|n| n.body.contains("process:powershell")));
+            assert!(
+                host.notifications()
+                    .iter()
+                    .any(|n| n.body.contains("process:powershell"))
+            );
         }
     }
 
@@ -3323,7 +4979,10 @@ mod tests {
             r#"{"version":1,"name":"taurus","projects":["D:\\repos\\api","D:\\repos\\web"]}"#,
         );
         // Simulate Windows junctions inside `C:\Users\alice\workspace` appearing as directories.
-        host.add_external_file(r"C:\Users\alice\workspace\api\.git\HEAD", "ref: refs/heads/main");
+        host.add_external_file(
+            r"C:\Users\alice\workspace\api\.git\HEAD",
+            "ref: refs/heads/main",
+        );
         host.add_external_file(r"C:\Users\alice\workspace\web\package.json", "{}");
 
         let mut plugin = WorkspacePlugin::default();
@@ -3368,14 +5027,22 @@ mod tests {
         let created = plugin
             .run_command("create-workspace", &host.invocation(), None)
             .unwrap();
-        assert_eq!(created.as_deref(), Some(r"C:\Users\alice\.openidea\workspaces\taurus"));
+        assert_eq!(
+            created.as_deref(),
+            Some(r"C:\Users\alice\.openidea\workspaces\taurus")
+        );
         assert!(host.opened_projects().is_empty());
         assert_eq!(host.refreshed_views(), vec![VIEW_ID]);
         assert_eq!(host.revealed_views(), vec![VIEW_ID]);
         let payload: serde_json::Value =
             serde_json::from_str(captured.borrow().as_deref().expect("powershell json")).unwrap();
         assert_eq!(payload["dir"], "~/.openidea/workspaces/taurus");
-        assert!(payload["workspace_json"].as_str().unwrap().contains("\"name\": \"taurus\""));
+        assert!(
+            payload["workspace_json"]
+                .as_str()
+                .unwrap()
+                .contains("\"name\": \"taurus\"")
+        );
         assert_eq!(payload["links"].as_array().unwrap().len(), 0);
         let manifest: serde_json::Value =
             serde_json::from_str(payload["workspace_json"].as_str().unwrap()).unwrap();
@@ -3429,7 +5096,12 @@ mod tests {
             host.opened_projects(),
             vec![(r"C:\Users\alice\.openidea\workspaces\my-ws".into(), false)]
         );
-        let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
         assert_eq!(
             read_terminal_start_directory(&settings).as_deref(),
             Some(r"C:\Users\alice\.openidea\workspaces\my-ws")
@@ -3452,7 +5124,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(info.contains("Workspace name : my-ws"));
-        assert!(info.contains(r"Link sync      : synced (C:\Users\alice\.openidea\workspaces\my-ws)"));
+        assert!(
+            info.contains(r"Link sync      : synced (C:\Users\alice\.openidea\workspaces\my-ws)")
+        );
     }
 
     #[test]
@@ -3477,7 +5151,9 @@ mod tests {
         let sh_ref = Rc::clone(&sh_called);
         host.on_process("powershell", move |_args, _stdin| {
             if !*trusted_ref.borrow() {
-                return Err(Error::Denied("project is not trusted for process execution".into()));
+                return Err(Error::Denied(
+                    "project is not trusted for process execution".into(),
+                ));
             }
             Ok(ProcessOutput {
                 status: Some(0),
@@ -3507,13 +5183,31 @@ mod tests {
         assert!(host.notifications().is_empty());
         assert!(!*sh_called.borrow());
         assert!(!plugin.shell_permission_hint_shown);
+        assert_eq!(host.process_runs().len(), 1);
         let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
-        assert!(view.status.as_deref().unwrap_or("").contains("trust this project"));
+        assert!(
+            view.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("trust this project")
+        );
+        assert_eq!(host.process_runs().len(), 2);
+        assert!(host.notifications().is_empty());
+        assert!(!*sh_called.borrow());
 
         // Now user clicks Trust Project -> follow-up timer / settings-changed syncs immediately.
         *trusted.borrow_mut() = true;
-        plugin.handle_events(&[Event::Timer(TRUST_RETRY_TIMER_ID.into())], &host.invocation());
-        let settings = host.invocation().project().unwrap().read_file(SETTINGS_FILE).unwrap();
+        plugin.handle_events(
+            &[Event::Timer(TRUST_RETRY_TIMER_ID.into())],
+            &host.invocation(),
+        );
+        assert_eq!(host.process_runs().len(), 3);
+        let settings = host
+            .invocation()
+            .project()
+            .unwrap()
+            .read_file(SETTINGS_FILE)
+            .unwrap();
         assert_eq!(
             read_terminal_start_directory(&settings).as_deref(),
             Some(r"C:\Users\alice\.openidea\workspaces\my-ws")
@@ -3543,16 +5237,24 @@ mod tests {
         });
 
         let mut plugin = WorkspacePlugin::default();
-        plugin.handle_events(&[Event::FileOpened(r"D:\projects\api\README.md".into())], &host.invocation());
+        plugin.handle_events(
+            &[Event::FileOpened(r"D:\projects\api\README.md".into())],
+            &host.invocation(),
+        );
         assert_eq!(host.process_runs().len(), 1);
 
         // Same-window project switch closes old root and fires follow-up timer.
-        plugin.handle_events(&[Event::ProjectClosed(r"D:\workspace".into())], &host.invocation());
+        plugin.handle_events(
+            &[Event::ProjectClosed(r"D:\workspace".into())],
+            &host.invocation(),
+        );
         plugin.handle_events(&[Event::Timer(SYNC_TIMER_ID.into())], &host.invocation());
         assert_eq!(host.process_runs().len(), 2);
 
         // Open Permissions action command executes cleanly.
-        plugin.run_command("open-permissions", &host.invocation(), None).unwrap();
+        plugin
+            .run_command("open-permissions", &host.invocation(), None)
+            .unwrap();
     }
 
     #[test]
@@ -3587,12 +5289,19 @@ mod tests {
             &host.invocation(),
         );
         assert!(host.opened_projects().is_empty());
-        assert!(host.notifications().iter().any(|n| n.body.contains("Switch to this workspace folder")));
+        assert!(
+            host.notifications()
+                .iter()
+                .any(|n| n.body.contains("Switch to this workspace folder"))
+        );
 
         let switched = plugin
             .run_command("switch-named-workspace", &host.invocation(), None)
             .unwrap();
-        assert_eq!(switched.as_deref(), Some(r"C:\Users\alice\.openidea\workspaces\my-ws"));
+        assert_eq!(
+            switched.as_deref(),
+            Some(r"C:\Users\alice\.openidea\workspaces\my-ws")
+        );
         assert_eq!(
             host.opened_projects(),
             vec![(r"C:\Users\alice\.openidea\workspaces\my-ws".into(), false)]
@@ -3615,8 +5324,14 @@ mod tests {
         );
         host.on_process("powershell", |_args, stdin| {
             let payload: serde_json::Value = serde_json::from_str(stdin.unwrap()).unwrap();
-            assert_eq!(payload["ws_root"], r"C:\Users\alice\.openidea\workspaces\my-ws");
-            assert_eq!(payload["iso_dir"], r"C:\Users\alice\.openidea\workspaces\my-ws");
+            assert_eq!(
+                payload["ws_root"],
+                r"C:\Users\alice\.openidea\workspaces\my-ws"
+            );
+            assert_eq!(
+                payload["iso_dir"],
+                r"C:\Users\alice\.openidea\workspaces\my-ws"
+            );
             assert_eq!(payload["workspace_json"], "");
             Ok(ProcessOutput {
                 status: Some(0),

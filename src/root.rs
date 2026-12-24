@@ -126,8 +126,16 @@ pub fn paths_equal(a: &str, b: &str) -> bool {
         if a.is_ascii() && b.is_ascii() {
             a.len() == b.len()
                 && a.bytes().zip(b.bytes()).all(|(x, y)| {
-                    let x = if x == b'/' { b'\\' } else { x.to_ascii_lowercase() };
-                    let y = if y == b'/' { b'\\' } else { y.to_ascii_lowercase() };
+                    let x = if x == b'/' {
+                        b'\\'
+                    } else {
+                        x.to_ascii_lowercase()
+                    };
+                    let y = if y == b'/' {
+                        b'\\'
+                    } else {
+                        y.to_ascii_lowercase()
+                    };
                     x == y
                 })
         } else {
@@ -141,7 +149,11 @@ pub fn paths_equal(a: &str, b: &str) -> bool {
 /// Resolves a relative path (which may contain `.` or `..` segments) against `base`.
 pub fn resolve_relative_path(base: &str, rel: &str) -> String {
     let mut cur = normalize_path(base).to_owned();
-    let sep = if is_windows_path(&cur) && !cur.contains('/') { '\\' } else { '/' };
+    let sep = if is_windows_path(&cur) && !cur.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
     for seg in rel.split(['/', '\\']) {
         match seg {
             "" | "." => {}
@@ -195,8 +207,8 @@ pub fn join_path(dir: &str, child: &str) -> String {
     if dir.is_empty() {
         return child.to_owned();
     }
-    let use_backslash = (dir.contains('\\') && !dir.contains('/'))
-        || (is_windows_path(dir) && !dir.contains('/'));
+    let use_backslash =
+        (dir.contains('\\') && !dir.contains('/')) || (is_windows_path(dir) && !dir.contains('/'));
     let normalized_child;
     let child_part = if use_backslash && child.contains('/') {
         normalized_child = child.replace('/', "\\");
@@ -241,7 +253,9 @@ pub fn is_within(path: &str, base: &str) -> bool {
 /// Returns the final path segment (directory or file name).
 pub fn basename(path: &str) -> &str {
     let s = normalize_path(path);
-    s.rsplit(['/', '\\']).find(|seg| !seg.is_empty()).unwrap_or(s)
+    s.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(s)
 }
 
 fn strip_windows_verbatim_prefix(s: &str) -> &str {
@@ -291,23 +305,44 @@ mod tests {
 
     #[test]
     fn finds_marker_in_project_root() {
-        let fs = FakeFs::new(&["/Users/alice/ws/app/.openidea-workspace"], Some("/Users/alice"));
-        let res = resolve_root("/Users/alice/ws/app", Some("/Users/alice"), ".openidea-workspace", 5, &fs);
+        let fs = FakeFs::new(
+            &["/Users/alice/ws/app/.openidea-workspace"],
+            Some("/Users/alice"),
+        );
+        let res = resolve_root(
+            "/Users/alice/ws/app",
+            Some("/Users/alice"),
+            ".openidea-workspace",
+            5,
+            &fs,
+        );
         assert_eq!(res.root, "/Users/alice/ws/app");
         assert_eq!(res.source, Source::Marker);
     }
 
     #[test]
     fn finds_marker_one_level_up() {
-        let fs = FakeFs::new(&["/Users/alice/projects/.openidea-workspace"], Some("/Users/alice"));
-        let res = resolve_root("/Users/alice/projects/api/", Some("/Users/alice"), ".openidea-workspace", 5, &fs);
+        let fs = FakeFs::new(
+            &["/Users/alice/projects/.openidea-workspace"],
+            Some("/Users/alice"),
+        );
+        let res = resolve_root(
+            "/Users/alice/projects/api/",
+            Some("/Users/alice"),
+            ".openidea-workspace",
+            5,
+            &fs,
+        );
         assert_eq!(res.root, "/Users/alice/projects");
         assert_eq!(res.source, Source::Marker);
     }
 
     #[test]
     fn finds_marker_three_levels_up() {
-        let fs = FakeFs::new(&["/Users/alice/org/.openidea-workspace"], Some("/Users/alice"));
+        let fs = FakeFs::new(
+            &["/Users/alice/org/.openidea-workspace"],
+            Some("/Users/alice"),
+        );
         let res = resolve_root(
             "/Users/alice/org/team/services/billing",
             Some("/Users/alice"),
@@ -321,7 +356,10 @@ mod tests {
 
     #[test]
     fn respects_max_levels_up() {
-        let fs = FakeFs::new(&["/Users/alice/org/.openidea-workspace"], Some("/Users/alice"));
+        let fs = FakeFs::new(
+            &["/Users/alice/org/.openidea-workspace"],
+            Some("/Users/alice"),
+        );
         let res = resolve_root(
             "/Users/alice/org/team/services/billing",
             Some("/Users/alice"),
@@ -336,7 +374,13 @@ mod tests {
     #[test]
     fn stops_at_home_directory() {
         let fs = FakeFs::new(&["/Users/.openidea-workspace"], None);
-        let res = resolve_root("/Users/alice/projects/app", Some("/Users/alice"), ".openidea-workspace", 10, &fs);
+        let res = resolve_root(
+            "/Users/alice/projects/app",
+            Some("/Users/alice"),
+            ".openidea-workspace",
+            10,
+            &fs,
+        );
         assert_eq!(res.root, "/Users/alice/projects");
         assert_eq!(res.source, Source::ParentFallback);
     }
@@ -344,7 +388,13 @@ mod tests {
     #[test]
     fn falls_back_when_marker_missing() {
         let fs = FakeFs::new(&[], Some("/Users/alice"));
-        let res = resolve_root("/Users/alice/projects/app", Some("/Users/alice"), ".openidea-workspace", 5, &fs);
+        let res = resolve_root(
+            "/Users/alice/projects/app",
+            Some("/Users/alice"),
+            ".openidea-workspace",
+            5,
+            &fs,
+        );
         assert_eq!(res.root, "/Users/alice/projects");
         assert_eq!(res.source, Source::ParentFallback);
     }
@@ -357,7 +407,13 @@ mod tests {
                 None
             }
         }
-        let res = resolve_root("/Users/alice/projects/app", Some("/Users/alice"), ".openidea-workspace", 5, &DeniedFs);
+        let res = resolve_root(
+            "/Users/alice/projects/app",
+            Some("/Users/alice"),
+            ".openidea-workspace",
+            5,
+            &DeniedFs,
+        );
         assert_eq!(res.root, "/Users/alice/projects");
         assert_eq!(res.source, Source::ParentFallback);
     }
@@ -365,7 +421,13 @@ mod tests {
     #[test]
     fn stops_at_sandbox_boundary_without_explicit_home() {
         let fs = FakeFs::new(&["/Users/.openidea-workspace"], Some("/Users/alice"));
-        let res = resolve_root("/Users/alice/projects/app", None, ".openidea-workspace", 10, &fs);
+        let res = resolve_root(
+            "/Users/alice/projects/app",
+            None,
+            ".openidea-workspace",
+            10,
+            &fs,
+        );
         assert_eq!(res.root, "/Users/alice/projects");
         assert_eq!(res.source, Source::ParentFallback);
     }
@@ -379,7 +441,10 @@ mod tests {
 
     #[test]
     fn handles_windows_paths() {
-        let fs = FakeFs::new(&[r"C:\Users\alice\ws\.openidea-workspace"], Some(r"C:\Users\alice"));
+        let fs = FakeFs::new(
+            &[r"C:\Users\alice\ws\.openidea-workspace"],
+            Some(r"C:\Users\alice"),
+        );
         let res = resolve_root(
             r"C:\Users\alice\ws\app",
             Some(r"C:\Users\alice"),
@@ -393,7 +458,10 @@ mod tests {
 
     #[test]
     fn normalizes_windows_verbatim_case_and_separators() {
-        assert_eq!(normalize_path(r"\\?\C:\Users\Alice\workspace\"), r"C:\Users\Alice\workspace");
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\Alice\workspace\"),
+            r"C:\Users\Alice\workspace"
+        );
         assert_eq!(normalize_path(r"\\?\C:\"), r"C:\");
         assert!(is_windows_path(r"C:\Users\Alice\ws"));
         assert!(is_windows_path("C:/Users/Alice/ws"));
@@ -402,7 +470,10 @@ mod tests {
         assert!(!is_windows_path("~/.openidea/workspaces"));
 
         assert!(paths_equal(r"C:\Users\Alice\App\", "c:/users/alice/app"));
-        assert!(paths_equal(r"\\?\C:\Users\Alice\App", r"C:\Users\Alice\App"));
+        assert!(paths_equal(
+            r"\\?\C:\Users\Alice\App",
+            r"C:\Users\Alice\App"
+        ));
         assert!(!paths_equal("/Users/Alice/App", "/Users/alice/App"));
 
         assert!(is_within(r"c:/users/alice/ws/app", r"C:\Users\Alice"));

@@ -12,6 +12,7 @@ pub struct WorkspaceRow {
     pub name: String,
     pub detail: String,
     pub expanded: bool,
+    pub selected: bool,
     pub editable: bool,
     pub projects: Vec<ProjectRow>,
 }
@@ -33,15 +34,28 @@ pub fn render(workspaces: &[WorkspaceRow]) -> String {
     for workspace in workspaces {
         let chevron = if workspace.expanded { "▾" } else { "▸" };
         let editable = if workspace.editable { "1" } else { "0" };
+        let class = if workspace.selected {
+            "workspace-row selected"
+        } else {
+            "workspace-row"
+        };
+        let current = if workspace.selected {
+            "<span class=\"current\">Current</span>"
+        } else {
+            ""
+        };
         write!(
             rows,
-            r#"<section><div class="workspace-row" data-key="{}" data-editable="{}" role="button" tabindex="0" aria-expanded="{}"><span class="chevron">{}</span>{}<span class="name">{}</span><span class="detail">{}</span></div>"#,
+            r#"<section><div class="{}" data-key="{}" data-editable="{}" role="button" tabindex="0" aria-expanded="{}" aria-current="{}"><span class="chevron">{}</span>{}<span class="name">{}</span>{}<span class="detail">{}</span></div>"#,
+            class,
             escape(&workspace.key),
             editable,
             workspace.expanded,
+            workspace.selected,
             chevron,
             folder_icon(),
             escape(&workspace.name),
+            current,
             escape(&workspace.detail),
         )
         .unwrap();
@@ -79,11 +93,13 @@ body {{ overflow:auto; }}
 .workspace-row {{ margin:0 4px; }}
 .project-row {{ margin-left:27px; padding-left:12px; }}
 .workspace-row:hover,.project-row:hover {{ background:var(--openidea-bg-hover); }}
+.workspace-row.selected {{ background:var(--openidea-bg-hover); color:var(--openidea-fg-strong); }}
 .workspace-row:focus-visible {{ box-shadow:inset 0 0 0 1px var(--openidea-focus-ring); }}
 svg {{ width:16px; height:16px; flex:none; color:var(--openidea-fg-muted); }}
 .chevron {{ width:12px; flex:none; color:var(--openidea-fg-muted); text-align:center; }}
 .name {{ min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
 .detail {{ min-width:0; margin-left:auto; padding-left:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--openidea-fg-muted); }}
+.current {{ flex:none; color:var(--openidea-fg-muted); }}
 .projects {{ margin:0; }}
 #context-menu {{ position:fixed; z-index:10; min-width:176px; padding:4px; border:1px solid var(--openidea-border); border-radius:8px; background:var(--openidea-bg-elevated); box-shadow:0 8px 24px #0002; }}
 #context-menu[hidden] {{ display:none; }}
@@ -147,6 +163,7 @@ mod tests {
             name: "A & B".into(),
             detail: "1 project".into(),
             expanded: true,
+            selected: true,
             editable: true,
             projects: vec![ProjectRow {
                 key: "managed:[\"/ws\"]".into(),
@@ -158,6 +175,9 @@ mod tests {
 
         assert!(html.contains("A &amp; B"));
         assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("class=\"workspace-row selected\""));
+        assert!(html.contains("aria-current=\"true\""));
+        assert!(html.contains(">Current</span><span class=\"detail\">1 project</span>"));
         assert!(!html.contains("<script>alert"));
         assert!(html.contains("action:'new'"));
         assert!(html.contains("action:'add'"));

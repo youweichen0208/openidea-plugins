@@ -95,7 +95,9 @@ pub fn parse_workspace_json(project_root: &str, raw: &str) -> Option<NativeMode>
         }
     }
 
-    let is_container = members.first().is_none_or(|first| !paths_equal(first, root));
+    let is_container = members
+        .first()
+        .is_none_or(|first| !paths_equal(first, root));
     let name = parsed.name.unwrap_or_default().trim().to_owned();
     if is_container {
         Some(NativeMode::Container { name, members })
@@ -109,7 +111,10 @@ fn is_absolute(path: &str) -> bool {
     let b = p.as_bytes();
     p.starts_with('/')
         || p.starts_with('\\')
-        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\'))
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'/' || b[2] == b'\\'))
 }
 
 #[cfg(test)]
@@ -158,7 +163,10 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_version_and_invalid_json() {
-        assert_eq!(parse_workspace_json("/ws", r#"{"version":2,"name":"x","projects":[]}"#), None);
+        assert_eq!(
+            parse_workspace_json("/ws", r#"{"version":2,"name":"x","projects":[]}"#),
+            None
+        );
         assert_eq!(parse_workspace_json("/ws", "not json"), None);
     }
 
@@ -186,7 +194,8 @@ mod tests {
                 "D:\\code\\service-b\\"
             ]
         }"#;
-        let container = parse_workspace_json(r"\\?\C:\Users\Alice\workspace", container_raw).unwrap();
+        let container =
+            parse_workspace_json(r"\\?\C:\Users\Alice\workspace", container_raw).unwrap();
         assert!(container.is_container());
         assert!(container.is_mounted(r"d:\code\service-a", r"C:\Users\Alice\workspace"));
     }

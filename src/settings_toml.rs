@@ -40,11 +40,7 @@ pub fn upsert_terminal_start_directory(existing: &str, dir: &str) -> Option<Stri
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            let section = trimmed
-                .split('#')
-                .next()
-                .unwrap_or("")
-                .trim();
+            let section = trimmed.split('#').next().unwrap_or("").trim();
             if section == "[terminal]" {
                 in_terminal = true;
                 terminal_header_idx = Some(idx);
@@ -149,7 +145,9 @@ pub fn remove_terminal_start_directory(existing: &str) -> Option<String> {
     lines.remove(idx);
 
     if let Some(h_idx) = header_idx {
-        let end = section_end.map(|e| e.saturating_sub(1)).unwrap_or(lines.len());
+        let end = section_end
+            .map(|e| e.saturating_sub(1))
+            .unwrap_or(lines.len());
         if h_idx < idx && h_idx + 1 <= end && end <= lines.len() {
             let has_remaining_body = lines[h_idx + 1..end].iter().any(|l| !l.trim().is_empty());
             if !has_remaining_body {
@@ -209,7 +207,8 @@ mod tests {
 
     #[test]
     fn creates_new_settings_file_when_empty() {
-        let out = upsert_terminal_start_directory("", "/Users/alice/.openidea/workspaces/taurus").unwrap();
+        let out = upsert_terminal_start_directory("", "/Users/alice/.openidea/workspaces/taurus")
+            .unwrap();
         assert_eq!(
             out,
             "[terminal]\nstartDirectory = \"/Users/alice/.openidea/workspaces/taurus\"\n"
@@ -244,14 +243,20 @@ mod tests {
             updated,
             "[terminal]\nstartDirectory = \"/ws/taurus\"\ntabName = \"Local\"\n"
         );
-        assert_eq!(upsert_terminal_start_directory(&updated, "/ws/taurus"), None);
+        assert_eq!(
+            upsert_terminal_start_directory(&updated, "/ws/taurus"),
+            None
+        );
     }
 
     #[test]
     fn reads_and_removes_windows_escaped_start_directory() {
         let win_dir = r"C:\Users\alice\.openidea\workspaces\测试";
         let toml = upsert_terminal_start_directory("", win_dir).unwrap();
-        assert_eq!(read_terminal_start_directory(&toml).as_deref(), Some(win_dir));
+        assert_eq!(
+            read_terminal_start_directory(&toml).as_deref(),
+            Some(win_dir)
+        );
         assert_eq!(remove_terminal_start_directory(&toml).as_deref(), Some(""));
 
         let mixed = "[editor]\nfontSize = 14\n\n[terminal]\nfontSize = 13\nstartDirectory = \"C:\\\\Users\\\\alice\\\\.openidea\\\\workspaces\\\\ws\"\n";

@@ -584,8 +584,7 @@ fn sanitize_link_name(raw: &str) -> String {
         .trim()
         .chars()
         .filter(|&c| {
-            !c.is_control()
-                && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            !c.is_control() && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
         })
         .collect();
     let cleaned = cleaned.trim_start_matches('.').trim_end_matches(['.', ' ']);
@@ -650,8 +649,8 @@ pub fn plan_projection(
     // otherwise project under `<isolated_base_dir>/<slug>` (e.g. ~/.openidea/workspaces/taurusdb)
     // and materialize `.openidea/workspace.json` there so switching to it makes built-in
     // terminals show `pwd` = `<slug>` and `ls` = configured projects immediately.
-    let same_name_container =
-        native.is_container() && sanitize_slug(basename(&norm_root)).to_lowercase() == slug.to_lowercase();
+    let same_name_container = native.is_container()
+        && sanitize_slug(basename(&norm_root)).to_lowercase() == slug.to_lowercase();
     let dir = if same_name_container {
         norm_root
     } else {
@@ -709,7 +708,10 @@ pub fn is_managed_isolated_dir(dir: &str, isolated_base_dir: &str) -> bool {
         if rel_norm.is_empty() {
             return false;
         }
-        let parent_norm = parent.replace('\\', "/").trim_end_matches('/').to_lowercase();
+        let parent_norm = parent
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase();
         let needle = format!("/{rel_norm}");
         parent_norm.ends_with(&needle)
     } else {
@@ -825,7 +827,12 @@ pub fn create_workspace_powershell_command(
 
 /// Builds the argument vector for safely deleting a managed workspace with `sh`.
 pub fn delete_workspace_command_args(dir: &str) -> Vec<String> {
-    vec!["-c".into(), DELETE_WORKSPACE_SCRIPT.into(), "_".into(), dir.to_owned()]
+    vec![
+        "-c".into(),
+        DELETE_WORKSPACE_SCRIPT.into(),
+        "_".into(),
+        dir.to_owned(),
+    ]
 }
 
 /// Builds `(args, stdin_json)` for safely deleting a managed workspace with PowerShell.
@@ -849,7 +856,10 @@ mod tests {
     fn container_with_matching_folder_name_targets_same_dir() {
         let native = NativeMode::Container {
             name: "taurus".into(),
-            members: vec!["/Users/alice/projects/blog".into(), "/Users/alice/projects/skillset".into()],
+            members: vec![
+                "/Users/alice/projects/blog".into(),
+                "/Users/alice/projects/skillset".into(),
+            ],
         };
         let plan = plan_projection(
             IsolatedMode::Auto,
@@ -861,7 +871,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(plan.container_root.as_deref(), Some("/Users/alice/workspaces/taurus"));
+        assert_eq!(
+            plan.container_root.as_deref(),
+            Some("/Users/alice/workspaces/taurus")
+        );
         assert_eq!(plan.dir, "/Users/alice/workspaces/taurus");
         assert_eq!(
             plan.links,
@@ -876,7 +889,10 @@ mod tests {
     fn container_in_generic_or_shared_folder_passes_both_root_and_named_dir() {
         let native = NativeMode::Container {
             name: "taurusdb".into(),
-            members: vec!["/Users/alice/projects/huawei-ppt-test".into(), "/Users/alice/projects/pi-harness".into()],
+            members: vec![
+                "/Users/alice/projects/huawei-ppt-test".into(),
+                "/Users/alice/projects/pi-harness".into(),
+            ],
         };
         let plan = plan_projection(
             IsolatedMode::Auto,
@@ -890,7 +906,10 @@ mod tests {
 
         // container_root is passed so sh syncs /Users/alice/workspace in-place if standalone,
         // AND dir targets ~/.openidea/workspaces/taurusdb so the prompt shows `taurusdb`.
-        assert_eq!(plan.container_root.as_deref(), Some("/Users/alice/workspace"));
+        assert_eq!(
+            plan.container_root.as_deref(),
+            Some("/Users/alice/workspace")
+        );
         assert_eq!(plan.dir, "~/.openidea/workspaces/taurusdb");
 
         let args = sync_command_args(&plan);
@@ -972,7 +991,10 @@ mod tests {
         .unwrap();
 
         assert!(is_windows_host(r"C:\Users\alice\workspace", &plan));
-        assert_eq!(plan.container_root.as_deref(), Some(r"C:\Users\alice\workspace"));
+        assert_eq!(
+            plan.container_root.as_deref(),
+            Some(r"C:\Users\alice\workspace")
+        );
         assert_eq!(plan.dir, "~/.openidea/workspaces/金牛座");
 
         let (args, stdin_json) = sync_powershell_command(&plan);
@@ -988,14 +1010,21 @@ mod tests {
             r"C:\Users\alice\.openidea\workspaces\金牛座",
             DEFAULT_WORKSPACES_BASE
         ));
-        assert!(!is_managed_isolated_dir(r"D:\custom\dir", DEFAULT_WORKSPACES_BASE));
+        assert!(!is_managed_isolated_dir(
+            r"D:\custom\dir",
+            DEFAULT_WORKSPACES_BASE
+        ));
     }
 
     #[test]
     fn projection_scripts_fit_within_openidea_max_arg_bytes() {
         // OpenIDEA enforces MAX_ARG_BYTES = 4096 per process argument in wit_host.rs.
         const MAX_ARG_BYTES: usize = 4096;
-        assert!(SYNC_SCRIPT.len() <= MAX_ARG_BYTES, "SYNC_SCRIPT too large: {}", SYNC_SCRIPT.len());
+        assert!(
+            SYNC_SCRIPT.len() <= MAX_ARG_BYTES,
+            "SYNC_SCRIPT too large: {}",
+            SYNC_SCRIPT.len()
+        );
         assert!(
             CREATE_WORKSPACE_SCRIPT.len() <= MAX_ARG_BYTES,
             "CREATE_WORKSPACE_SCRIPT too large: {}",
@@ -1029,7 +1058,8 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let base = std::env::temp_dir().join(format!("openidea-ws-sync-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("openidea-ws-sync-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let project_a = base.join("original-a");
         let project_b = base.join("original-b");
@@ -1042,7 +1072,10 @@ mod tests {
         let mut plan = ProjectionPlan {
             container_root: None,
             dir: workspace.to_string_lossy().into_owned(),
-            links: assign_link_names(&[project_a.to_string_lossy().into_owned(), project_b.to_string_lossy().into_owned()]),
+            links: assign_link_names(&[
+                project_a.to_string_lossy().into_owned(),
+                project_b.to_string_lossy().into_owned(),
+            ]),
             workspace_json: Some("two-projects".into()),
         };
         let run = |plan: &ProjectionPlan| {
@@ -1063,19 +1096,42 @@ mod tests {
         };
 
         let out = run(&plan);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(std::fs::read_link(workspace.join("original-a")).unwrap(), project_a);
-        assert_eq!(std::fs::read_link(workspace.join("original-b")).unwrap(), project_b);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_link(workspace.join("original-a")).unwrap(),
+            project_a
+        );
+        assert_eq!(
+            std::fs::read_link(workspace.join("original-b")).unwrap(),
+            project_b
+        );
 
         plan.links = assign_link_names(&[project_a.to_string_lossy().into_owned()]);
         plan.workspace_json = Some("one-project".into());
         let out = run(&plan);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(workspace.join("original-a").exists());
         assert!(!workspace.join("original-b").exists());
-        assert_eq!(std::fs::read_to_string(project_a.join("README.md")).unwrap(), "a");
-        assert_eq!(std::fs::read_to_string(project_b.join("README.md")).unwrap(), "b");
-        assert_eq!(std::fs::read_to_string(workspace.join(".openidea/workspace.json")).unwrap(), "one-project\n");
+        assert_eq!(
+            std::fs::read_to_string(project_a.join("README.md")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_b.join("README.md")).unwrap(),
+            "b"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".openidea/workspace.json")).unwrap(),
+            "one-project\n"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1085,7 +1141,8 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::process::Command;
 
-        let base = std::env::temp_dir().join(format!("openidea-ws-delete-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("openidea-ws-delete-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let project = base.join("original-project");
         let workspace = base.join("managed-workspace");
@@ -1097,9 +1154,16 @@ mod tests {
 
         let args = delete_workspace_command_args(workspace.to_str().unwrap());
         let out = Command::new("sh").args(&args).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(!workspace.exists());
-        assert_eq!(std::fs::read_to_string(project.join("README.md")).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(project.join("README.md")).unwrap(),
+            "original"
+        );
 
         let real_project = workspace.join("openidea-py-playground");
         std::fs::create_dir_all(&real_project).unwrap();
@@ -1111,13 +1175,26 @@ mod tests {
         symlink(&project, workspace.join("project")).unwrap();
 
         let out = Command::new("sh").args(&args).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(workspace.exists());
         assert!(std::fs::symlink_metadata(workspace.join("project")).is_err());
         assert!(!workspace.join(".openidea/workspace.json").exists());
-        assert_eq!(std::fs::read_to_string(real_project.join("README.md")).unwrap(), "keep");
-        assert_eq!(std::fs::read_to_string(workspace.join(".openidea/changelists.json")).unwrap(), "changelists");
-        assert_eq!(std::fs::read_to_string(workspace.join(".openidea/.gitignore")).unwrap(), "ignore");
+        assert_eq!(
+            std::fs::read_to_string(real_project.join("README.md")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".openidea/changelists.json")).unwrap(),
+            "changelists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".openidea/.gitignore")).unwrap(),
+            "ignore"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1129,7 +1206,8 @@ mod tests {
         use std::process::{Command, Stdio};
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let base = std::env::temp_dir().join(format!("openidea-ws-delete-ps-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("openidea-ws-delete-ps-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let project = base.join("original-project");
         let workspace = base.join("managed-workspace");
@@ -1145,13 +1223,23 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
             child.wait_with_output().unwrap()
         };
         let links = vec![("project".into(), project.to_string_lossy().into_owned())];
-        let (args, stdin) = create_workspace_powershell_command(workspace.to_str().unwrap(), "{}", &links);
+        let (args, stdin) =
+            create_workspace_powershell_command(workspace.to_str().unwrap(), "{}", &links);
         let out = run(&args, stdin);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         let real_project = workspace.join("openidea-py-playground");
         std::fs::create_dir_all(&real_project).unwrap();
@@ -1161,14 +1249,30 @@ mod tests {
 
         let (args, stdin) = delete_workspace_powershell_command(workspace.to_str().unwrap());
         let out = run(&args, stdin);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(workspace.exists());
         assert!(std::fs::symlink_metadata(workspace.join("project")).is_err());
         assert!(!workspace.join(".openidea/workspace.json").exists());
-        assert_eq!(std::fs::read_to_string(real_project.join("README.md")).unwrap(), "keep");
-        assert_eq!(std::fs::read_to_string(workspace.join(".openidea/changelists.json")).unwrap(), "changelists");
-        assert_eq!(std::fs::read_to_string(workspace.join(".openidea/.gitignore")).unwrap(), "ignore");
-        assert_eq!(std::fs::read_to_string(project.join("README.md")).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(real_project.join("README.md")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".openidea/changelists.json")).unwrap(),
+            "changelists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".openidea/.gitignore")).unwrap(),
+            "ignore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("README.md")).unwrap(),
+            "original"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1186,7 +1290,11 @@ mod tests {
         let ws_root = base.join("workspace");
         let proj_api = base.join("projects").join("api");
         let proj_wiki = base.join("my-wiki");
-        for dir in [ws_root.join(".openidea"), proj_api.clone(), proj_wiki.clone()] {
+        for dir in [
+            ws_root.join(".openidea"),
+            proj_api.clone(),
+            proj_wiki.clone(),
+        ] {
             std::fs::create_dir_all(&dir).unwrap();
         }
         std::fs::write(proj_api.join("README.md"), "api-ok").unwrap();
@@ -1221,7 +1329,12 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn powershell");
-        child.stdin.take().unwrap().write_all(stdin_json.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_json.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().expect("wait powershell");
         assert!(
             out.status.success(),
@@ -1230,17 +1343,33 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let resolved = String::from_utf8(out.stdout).unwrap().trim().to_owned();
-        let expected_iso = fake_home.join(".openidea").join("workspaces").join("测试空间");
+        let expected_iso = fake_home
+            .join(".openidea")
+            .join("workspaces")
+            .join("测试空间");
         assert_eq!(resolved, expected_iso.to_string_lossy());
 
         // Verify junctions exist in BOTH D:\workspace (in-place) and the named isolated directory.
-        assert_eq!(std::fs::read_to_string(ws_root.join("api").join("README.md")).unwrap(), "api-ok");
-        assert_eq!(std::fs::read_to_string(ws_root.join("my-wiki").join("README.md")).unwrap(), "wiki-ok");
-        assert_eq!(std::fs::read_to_string(expected_iso.join("api").join("README.md")).unwrap(), "api-ok");
-        assert_eq!(std::fs::read_to_string(expected_iso.join("my-wiki").join("README.md")).unwrap(), "wiki-ok");
+        assert_eq!(
+            std::fs::read_to_string(ws_root.join("api").join("README.md")).unwrap(),
+            "api-ok"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws_root.join("my-wiki").join("README.md")).unwrap(),
+            "wiki-ok"
+        );
+        assert_eq!(
+            std::fs::read_to_string(expected_iso.join("api").join("README.md")).unwrap(),
+            "api-ok"
+        );
+        assert_eq!(
+            std::fs::read_to_string(expected_iso.join("my-wiki").join("README.md")).unwrap(),
+            "wiki-ok"
+        );
 
         // Verify materialized .openidea/workspace.json (UTF-8 without BOM) inside the named isolated directory.
-        let ws_json_bytes = std::fs::read(expected_iso.join(".openidea").join("workspace.json")).unwrap();
+        let ws_json_bytes =
+            std::fs::read(expected_iso.join(".openidea").join("workspace.json")).unwrap();
         assert!(
             !(ws_json_bytes.len() >= 3
                 && ws_json_bytes[0] == 0xEF
