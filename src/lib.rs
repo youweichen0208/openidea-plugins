@@ -1072,6 +1072,12 @@ impl WorkspacePlugin {
         let mut members = choice.members.clone();
         members.push(path.clone());
         if self.save_workspace_choice(&project, &project_root, &choice, members)? {
+            if settings.auto_attach_added
+                && !native.is_container()
+                && !native.is_mounted(&path, &project_root)
+            {
+                self.attach_folder_to_project_view(&path)?;
+            }
             host::notify(
                 NotificationLevel::Info,
                 "Workspace",
@@ -5026,7 +5032,21 @@ mod tests {
 
     #[test]
     fn add_project_context_skips_workspace_picker() {
-        let host = setup_managed_workspace_host();
+        let host = setup_managed_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:git",
+            "process:sh",
+            "storage",
+        ]);
+        let attached: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let attached_ref = Rc::clone(&attached);
+        host.on_command("project.attachFolder", move |arg| {
+            attached_ref.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
         host.on_process("sh", |_, _| {
             Ok(ProcessOutput {
                 status: Some(0),
@@ -5046,6 +5066,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(added.as_deref(), Some("/Users/alice/projects/app-b"));
+        assert_eq!(
+            *attached.borrow(),
+            vec![Some("/Users/alice/projects/app-b".into())]
+        );
     }
 
     #[test]

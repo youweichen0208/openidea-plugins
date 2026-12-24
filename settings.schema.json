@@ -21,7 +21,7 @@
     "autoAttachAdded": {
       "type": "boolean",
       "title": "Auto-attach added projects to Project view",
-      "description": "When adding a folder via Workspace: Add Project Folder, immediately attach it to OpenIDEA's Project panel.",
+      "description": "When adding a folder through Workspace, immediately attach it to OpenIDEA's Project panel.",
       "default": true
     },
     "isolatedTerminalMode": {
