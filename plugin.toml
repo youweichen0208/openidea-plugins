@@ -1,12 +1,12 @@
 id = "youweichen.workspace"
 name = "Workspace"
-version = "0.4.1"
+version = "0.4.2"
 description = "Manage isolated multi-project workspaces, refresh Git status, and pull the latest changes across their projects."
 authors = ["Youwei Chen"]
 homepage = "https://github.com/youweichen0208/openidea-workspace-plugin"
 license = "MIT"
 description-file = "README.md"
-change-notes = "0.4.1 — Show per-repository progress immediately for Git status and pull operations, keep completed reports in Output without opening the panel, and cover Windows Git status rendering."
+change-notes = "0.4.2 — Attach newly added managed projects to the native Project panel, honor the auto-attach setting, and preserve container workspace projection behavior."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.22"
