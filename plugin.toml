@@ -1,12 +1,12 @@
 id = "youweichen.workspace"
 name = "Workspace"
-version = "0.3.0"
+version = "0.4.0"
 description = "Manage isolated multi-project workspaces, refresh Git status, and pull the latest changes across their projects."
 authors = ["Youwei Chen"]
 homepage = "https://github.com/youweichen0208/openidea-workspace-plugin"
 license = "MIT"
 description-file = "README.md"
-change-notes = "0.3.0 — Add a confirmed Switch Workspace action while keeping left-click limited to expansion, keep Current aligned with the active container workspace, expand tilde workspace roots for reliable project switching, deduplicate workspace roots, and use a clearer refresh icon."
+change-notes = "0.4.0 — Add start notifications and per-repository progress for Git status and pull operations, clear refresh success and failure states, detailed pull result counts, and an explicit message when all repositories are already up to date."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.22"

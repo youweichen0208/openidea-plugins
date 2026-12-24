@@ -2646,6 +2646,15 @@ impl WorkspacePlugin {
             return Ok(None);
         }
 
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace: Git Status",
+            &format!(
+                "Refreshing Git status for {} repositories under `{}`…",
+                repos.len(),
+                resolved.root
+            ),
+        );
         let task = host::begin_task("Workspace: Git Status", true);
         let total = repos.len() as u32;
         let mut rows = Vec::with_capacity(repos.len());
@@ -2654,7 +2663,15 @@ impl WorkspacePlugin {
             if task.is_cancelled() {
                 break;
             }
-            task.report(i as u32, Some(total), Some(&repo.name));
+            task.report(
+                i as u32,
+                Some(total),
+                Some(&format!(
+                    "Refreshing Git status: {} ({}/{total})",
+                    repo.name,
+                    i + 1
+                )),
+            );
             match project.run_process("git", &status_args(&repo.path), None) {
                 Ok(out) if out.status == Some(0) => {
                     let parsed = parse_status(&out.stdout);
@@ -2683,27 +2700,52 @@ impl WorkspacePlugin {
                 }
             }
         }
-        task.report(rows.len() as u32, Some(total), Some("Done"));
-        host::refresh_view(VIEW_ID);
-
-        let report = format_status_table(&resolved.root, &rows);
-        write_output(&report)?;
-
         let dirty = rows
             .iter()
             .filter(|(_, r)| matches!(r, Ok(s) if !s.is_clean()))
             .count();
         let errors = rows.iter().filter(|(_, r)| r.is_err()).count();
-        host::notify(
-            NotificationLevel::Info,
-            "Workspace: Git Status",
-            &format!(
-                "Checked {} repos: {} dirty, {} errors. See Output › Workspace.",
-                rows.len(),
-                dirty,
-                errors
-            ),
-        );
+        let cancelled = rows.len() < repos.len();
+        let task_status = if cancelled {
+            "Git status refresh cancelled"
+        } else if errors > 0 {
+            "Git status refresh failed"
+        } else {
+            "Git status refreshed"
+        };
+        task.report(rows.len() as u32, Some(total), Some(task_status));
+        host::refresh_view(VIEW_ID);
+
+        let report = format_status_table(&resolved.root, &rows);
+        write_output(&report)?;
+
+        let (level, message) = if cancelled {
+            (
+                NotificationLevel::Warning,
+                format!(
+                    "Git status refresh cancelled: {} of {} repositories checked. Partial results are in Output › Workspace.",
+                    rows.len(),
+                    repos.len()
+                ),
+            )
+        } else if errors > 0 {
+            (
+                NotificationLevel::Warning,
+                format!(
+                    "Git status refresh failed for {errors} of {} repositories. See Output › Workspace for details.",
+                    repos.len()
+                ),
+            )
+        } else {
+            (
+                NotificationLevel::Info,
+                format!(
+                    "Git status refreshed: {} repositories checked, {dirty} with local changes. See Output › Workspace.",
+                    rows.len()
+                ),
+            )
+        };
+        host::notify(level, "Workspace: Git Status", &message);
         Ok(Some(report))
     }
 
@@ -2737,6 +2779,15 @@ impl WorkspacePlugin {
             return Ok(None);
         }
 
+        host::notify(
+            NotificationLevel::Info,
+            "Workspace: Git Pull",
+            &format!(
+                "Pulling latest changes for {} repositories under `{}`…",
+                repos.len(),
+                resolved.root
+            ),
+        );
         let task = host::begin_task("Workspace: Git Pull", true);
         let total = repos.len() as u32;
         let mut rows = Vec::with_capacity(repos.len());
@@ -2745,7 +2796,15 @@ impl WorkspacePlugin {
             if task.is_cancelled() {
                 break;
             }
-            task.report(i as u32, Some(total), Some(&repo.name));
+            task.report(
+                i as u32,
+                Some(total),
+                Some(&format!(
+                    "Pulling latest changes: {} ({}/{total})",
+                    repo.name,
+                    i + 1
+                )),
+            );
             match project.run_process("git", &pull_args(&repo.path), None) {
                 Ok(out) => {
                     rows.push((
@@ -2766,34 +2825,64 @@ impl WorkspacePlugin {
                 }
             }
         }
-        task.report(rows.len() as u32, Some(total), Some("Done"));
-
-        let report = format_pull_report(&resolved.root, &rows);
-        write_output(&report)?;
-
         let updated = rows
             .iter()
             .filter(|(_, o)| matches!(o, PullOutcome::Updated(_)))
+            .count();
+        let up_to_date = rows
+            .iter()
+            .filter(|(_, o)| matches!(o, PullOutcome::UpToDate))
             .count();
         let failed = rows
             .iter()
             .filter(|(_, o)| matches!(o, PullOutcome::Failed(_)))
             .count();
-        let level = if failed > 0 {
-            NotificationLevel::Warning
+        let cancelled = rows.len() < repos.len();
+        let task_status = if cancelled {
+            "Git pull cancelled"
+        } else if failed > 0 {
+            "Git pull failed"
+        } else if updated == 0 {
+            "All repositories up to date"
         } else {
-            NotificationLevel::Info
+            "Git pull completed"
         };
-        host::notify(
-            level,
-            "Workspace: Git Pull",
-            &format!(
-                "Pulled {} repos: {} updated, {} failed. See Output › Workspace.",
-                rows.len(),
-                updated,
-                failed
-            ),
-        );
+        task.report(rows.len() as u32, Some(total), Some(task_status));
+
+        let report = format_pull_report(&resolved.root, &rows);
+        write_output(&report)?;
+
+        let (level, message) = if cancelled {
+            (
+                NotificationLevel::Warning,
+                format!(
+                    "Git pull cancelled: {} of {} repositories processed. See Output › Workspace for partial results.",
+                    rows.len(),
+                    repos.len()
+                ),
+            )
+        } else if failed > 0 {
+            (
+                NotificationLevel::Warning,
+                format!(
+                    "Git pull failed for {failed} of {} repositories: {updated} updated, {up_to_date} already up to date. See Output › Workspace for details.",
+                    repos.len()
+                ),
+            )
+        } else if updated == 0 {
+            (
+                NotificationLevel::Info,
+                format!("All {} repositories are already up to date.", rows.len()),
+            )
+        } else {
+            (
+                NotificationLevel::Info,
+                format!(
+                    "Git pull completed: {updated} updated, {up_to_date} already up to date. See Output › Workspace."
+                ),
+            )
+        };
+        host::notify(level, "Workspace: Git Pull", &message);
         Ok(Some(report))
     }
 
@@ -3888,8 +3977,74 @@ mod tests {
         assert!(text.contains("1 modified"));
         assert!(text.contains("clean"));
 
+        let notifications = host.notifications();
+        assert_eq!(notifications.len(), 2);
+        assert_eq!(
+            notifications[0].body,
+            "Refreshing Git status for 2 repositories under `/Users/alice/projects`…"
+        );
+        assert_eq!(
+            notifications[1].body,
+            "Git status refreshed: 2 repositories checked, 1 with local changes. See Output › Workspace."
+        );
+        assert!(matches!(notifications[1].level, NotificationLevel::Info));
+
+        let tasks = host.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0].reports[0].2.as_deref(),
+            Some("Refreshing Git status: app-a (1/2)")
+        );
+        assert_eq!(
+            tasks[0].reports.last().unwrap().2.as_deref(),
+            Some("Git status refreshed")
+        );
+        assert!(tasks[0].ended);
+
         let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
         assert!(view_html(&view).contains("main · 1 modified"));
+    }
+
+    #[test]
+    fn git_status_reports_refresh_failures() {
+        let host = setup_workspace_host();
+        host.on_process("git", |args, _| {
+            let dir = args.get(1).map(String::as_str).unwrap_or("");
+            let output = if dir.ends_with("app-a") {
+                ProcessOutput {
+                    status: Some(0),
+                    stdout: "## main...origin/main\n".into(),
+                    stderr: String::new(),
+                }
+            } else {
+                ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "not a Git repository".into(),
+                }
+            };
+            Ok(output)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .run_command("git-status", &host.invocation(), None)
+            .unwrap();
+
+        let notifications = host.notifications();
+        assert_eq!(notifications.len(), 2);
+        assert!(matches!(
+            notifications[1].level,
+            NotificationLevel::Warning
+        ));
+        assert_eq!(
+            notifications[1].body,
+            "Git status refresh failed for 1 of 2 repositories. See Output › Workspace for details."
+        );
+        assert_eq!(
+            host.tasks()[0].reports.last().unwrap().2.as_deref(),
+            Some("Git status refresh failed")
+        );
     }
 
     #[test]
@@ -3916,6 +4071,102 @@ mod tests {
             .get(OUTPUT_CHANNEL)
             .expect("Workspace output channel");
         assert!(text.contains("0 updated, 2 up to date, 0 failed"));
+
+        let notifications = host.notifications();
+        assert_eq!(notifications.len(), 2);
+        assert_eq!(
+            notifications[0].body,
+            "Pulling latest changes for 2 repositories under `/Users/alice/projects`…"
+        );
+        assert_eq!(
+            notifications[1].body,
+            "All 2 repositories are already up to date."
+        );
+        assert!(matches!(notifications[1].level, NotificationLevel::Info));
+        assert_eq!(
+            host.tasks()[0].reports[0].2.as_deref(),
+            Some("Pulling latest changes: app-a (1/2)")
+        );
+        assert_eq!(
+            host.tasks()[0].reports.last().unwrap().2.as_deref(),
+            Some("All repositories up to date")
+        );
+        assert!(host.tasks()[0].ended);
+    }
+
+    #[test]
+    fn git_pull_reports_updated_repositories() {
+        let host = setup_workspace_host();
+        host.answer_next_prompt(Some(&["ok"]));
+        host.on_process("git", |args, _| {
+            let dir = args.get(1).map(String::as_str).unwrap_or("");
+            let stdout = if dir.ends_with("app-a") {
+                "Updating abc1234..def5678\nFast-forward\n"
+            } else {
+                "Already up to date.\n"
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .run_command("git-pull", &host.invocation(), None)
+            .unwrap();
+
+        let notifications = host.notifications();
+        assert_eq!(notifications.len(), 2);
+        assert!(matches!(notifications[1].level, NotificationLevel::Info));
+        assert_eq!(
+            notifications[1].body,
+            "Git pull completed: 1 updated, 1 already up to date. See Output › Workspace."
+        );
+    }
+
+    #[test]
+    fn git_pull_reports_failures() {
+        let host = setup_workspace_host();
+        host.answer_next_prompt(Some(&["ok"]));
+        host.on_process("git", |args, _| {
+            let dir = args.get(1).map(String::as_str).unwrap_or("");
+            let output = if dir.ends_with("app-a") {
+                ProcessOutput {
+                    status: Some(0),
+                    stdout: "Updating abc1234..def5678\nFast-forward\n".into(),
+                    stderr: String::new(),
+                }
+            } else {
+                ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "Not possible to fast-forward, aborting.".into(),
+                }
+            };
+            Ok(output)
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .run_command("git-pull", &host.invocation(), None)
+            .unwrap();
+
+        let notifications = host.notifications();
+        assert_eq!(notifications.len(), 2);
+        assert!(matches!(
+            notifications[1].level,
+            NotificationLevel::Warning
+        ));
+        assert_eq!(
+            notifications[1].body,
+            "Git pull failed for 1 of 2 repositories: 1 updated, 0 already up to date. See Output › Workspace for details."
+        );
+        assert_eq!(
+            host.tasks()[0].reports.last().unwrap().2.as_deref(),
+            Some("Git pull failed")
+        );
     }
 
     #[test]
