@@ -2664,7 +2664,7 @@ impl WorkspacePlugin {
                 break;
             }
             task.report(
-                i as u32,
+                (i + 1) as u32,
                 Some(total),
                 Some(&format!(
                     "Refreshing Git status: {} ({}/{total})",
@@ -2797,7 +2797,7 @@ impl WorkspacePlugin {
                 break;
             }
             task.report(
-                i as u32,
+                (i + 1) as u32,
                 Some(total),
                 Some(&format!(
                     "Pulling latest changes: {} ({}/{total})",
@@ -2990,6 +2990,7 @@ impl WorkspacePlugin {
         }
 
         write_output(&out)?;
+        let _ = host::output_reveal(OUTPUT_CHANNEL);
         Ok(Some(out))
     }
 }
@@ -3017,9 +3018,7 @@ fn maybe_clear_managed_terminal_setting(project: &Project, isolated_base_dir: &s
 
 fn write_output(text: &str) -> Result<(), Error> {
     host::output_clear(OUTPUT_CHANNEL)?;
-    host::output_append(OUTPUT_CHANNEL, text)?;
-    let _ = host::output_reveal(OUTPUT_CHANNEL);
-    Ok(())
+    host::output_append(OUTPUT_CHANNEL, text)
 }
 
 register_plugin!(WorkspacePlugin, views);
@@ -3991,6 +3990,7 @@ mod tests {
 
         let tasks = host.tasks();
         assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].reports[0].0, 1);
         assert_eq!(
             tasks[0].reports[0].2.as_deref(),
             Some("Refreshing Git status: app-a (1/2)")
@@ -4048,6 +4048,44 @@ mod tests {
     }
 
     #[test]
+    fn git_status_displays_summaries_for_windows_projects() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "ide.commands",
+            "fs.read:C:/Users/alice",
+            "process:git",
+            "storage",
+        ]);
+        host.set_project_root(Some("C:/Users/alice/projects/app-a"));
+        host.set_setting("isolatedWorkspaceDir", r#""C:/Users/alice/workspaces""#);
+        host.add_external_file(
+            "C:/Users/alice/workspaces/team/.openidea/workspace.json",
+            r#"{"version":1,"name":"team","projects":["C:/Users/alice/projects/app-a"]}"#,
+        );
+        host.add_external_file("C:/Users/alice/projects/.openidea-workspace", "");
+        host.add_external_file("C:/Users/alice/projects/app-a/Cargo.toml", "[package]");
+        host.add_external_file(
+            "C:/Users/alice/projects/app-a/.git/HEAD",
+            "ref: refs/heads/main",
+        );
+        host.on_process("git", |_, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "## main...origin/main\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .run_command("git-status", &host.invocation(), None)
+            .unwrap();
+
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        assert_eq!(view_html(&view).matches("main · clean").count(), 1);
+    }
+
+    #[test]
     fn git_pull_respects_confirmation_and_runs_ff_only() {
         let host = setup_workspace_host();
         host.answer_next_prompt(Some(&["ok"]));
@@ -4083,6 +4121,7 @@ mod tests {
             "All 2 repositories are already up to date."
         );
         assert!(matches!(notifications[1].level, NotificationLevel::Info));
+        assert_eq!(host.tasks()[0].reports[0].0, 1);
         assert_eq!(
             host.tasks()[0].reports[0].2.as_deref(),
             Some("Pulling latest changes: app-a (1/2)")
