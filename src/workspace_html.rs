@@ -140,7 +140,7 @@ tree.addEventListener('contextmenu',event=>{{
   const project=event.target.closest('.project-row[data-editable="1"]');
   if(project){{showMenu(event,[{{action:'remove',label:'Remove Project from Workspace',danger:true}}]);contextKey=project.dataset.key;return;}}
   const workspace=event.target.closest('.workspace-row[data-editable="1"]');
-  if(workspace){{showMenu(event,[{{action:'add',label:'Add Project to Workspace'}},{{action:'delete',label:'Delete Workspace',danger:true}}]);contextKey=workspace.dataset.key;return;}}
+  if(workspace){{showMenu(event,[{{action:'switch',label:'Switch Workspace…'}},{{action:'add',label:'Add Project to Workspace'}},{{action:'delete',label:'Delete Workspace',danger:true}}]);contextKey=workspace.dataset.key;return;}}
   if(!event.target.closest('.workspace-row,.project-row')){{contextKey='';showMenu(event,[{{action:'new',label:'New Workspace'}}]);}}
 }});
 menu.addEventListener('click',event=>{{const button=event.target.closest('button[data-action]');if(button)send(button.dataset.action,contextKey);}});
@@ -180,6 +180,7 @@ mod tests {
         assert!(html.contains(">Current</span><span class=\"detail\">1 project</span>"));
         assert!(!html.contains("<script>alert"));
         assert!(html.contains("action:'new'"));
+        assert!(html.contains("action:'switch'"));
         assert!(html.contains("action:'add'"));
         assert!(html.contains("action:'delete'"));
         assert!(html.contains("action:'remove'"));

@@ -4,6 +4,7 @@ Manage all isolated multi-project workspaces and their projects from OpenIDEA's 
 
 ## Features
 
+- **Select / Switch Workspace**: click a workspace only to expand or collapse its projects. To make a workspace current, synchronize its terminal directory, and open it in the current window's Project panel, right-click it and confirm **Switch Workspace…**.
 - **New / Delete Workspace**: right-click the sidebar's empty area to create a workspace, or right-click a workspace to delete it. Creation starts with an empty project list and does not switch the current project window; add projects afterwards through the workspace's right-click menu. Deletion requires confirmation.
 - **Add / Remove Project**: right-click a workspace to add a project folder directly, or right-click a project to remove it from its owning workspace. The workspace manifest and project links are updated together.
 - **Refresh Status**: run Git status across workspace repositories and show each repository's branch and working-tree summary inline; the full report is available in **Output › Workspace**.
