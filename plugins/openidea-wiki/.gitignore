@@ -1,0 +1,11 @@
+.scratch/
+.openidea/
+.DS_Store
+node_modules/
+dist/
+test-results/
+playwright-report/
+coverage/
+*.log
+
+backend/target/
