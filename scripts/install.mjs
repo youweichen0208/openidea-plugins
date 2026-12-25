@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { ensureSubmodules, npmCommand, plugins, pluginsDirectory, prepareEnvironment, readManifest, run } from './common.mjs'
+import { ensurePluginSources, npmCommand, plugins, pluginsDirectory, prepareEnvironment, readManifest, run } from './common.mjs'
 
 function sameTarget(path, target) {
   try {
@@ -83,7 +83,7 @@ function linkPlugins() {
 
 try {
   prepareEnvironment()
-  ensureSubmodules()
+  ensurePluginSources()
 
   const wiki = plugins[0]
   run(npmCommand, ['ci'], { cwd: wiki.source })

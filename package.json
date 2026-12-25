@@ -2,13 +2,12 @@
   "name": "openidea-plugins",
   "version": "1.0.0",
   "private": true,
-  "description": "Build, update, and link OpenIDEA Wiki and Workspace plugins",
+  "description": "Build and link OpenIDEA Wiki and Workspace plugins",
   "type": "module",
   "engines": {
     "node": ">=22.19"
   },
   "scripts": {
-    "plugins:install": "node scripts/install.mjs",
-    "plugins:update": "node scripts/update.mjs"
+    "plugins:install": "node scripts/install.mjs"
   }
 }

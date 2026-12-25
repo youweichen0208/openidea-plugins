@@ -72,13 +72,10 @@ export function prepareEnvironment({ build = true } = {}) {
   }
 }
 
-export function ensureSubmodules() {
+export function ensurePluginSources() {
   for (const plugin of plugins) {
     if (!existsSync(resolve(plugin.source, 'plugin.toml'))) {
-      run('git', ['submodule', 'update', '--init', '--recursive', '--', plugin.relative])
-    }
-    if (!existsSync(resolve(plugin.source, 'plugin.toml'))) {
-      throw new Error(`Submodule did not initialize correctly: ${plugin.relative}`)
+      throw new Error(`Plugin source is incomplete: ${plugin.relative}`)
     }
   }
 }
