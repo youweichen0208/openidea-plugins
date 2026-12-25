@@ -1,0 +1,53 @@
+{
+  "properties": {
+    "marker": {
+      "type": "string",
+      "title": "Workspace marker file",
+      "description": "Filename searched upward from the open project to locate the workspace root.",
+      "default": ".openidea-workspace"
+    },
+    "maxLevelsUp": {
+      "type": "integer",
+      "title": "Max parent levels to search",
+      "description": "Maximum number of ancestor directories to check for the marker file (stops at home directory).",
+      "default": 5
+    },
+    "projectMarkers": {
+      "type": "string",
+      "title": "Project marker files",
+      "description": "Comma-separated filenames or directories used to identify projects inside the workspace root.",
+      "default": ".git,package.json,Cargo.toml,pom.xml,build.gradle,build.gradle.kts,go.mod,pyproject.toml"
+    },
+    "autoAttachAdded": {
+      "type": "boolean",
+      "title": "Auto-attach added projects to Project view",
+      "description": "When adding a folder through Workspace, immediately attach it to OpenIDEA's Project panel.",
+      "default": true
+    },
+    "isolatedTerminalMode": {
+      "type": "string",
+      "title": "Isolated symlink terminal directory",
+      "description": "auto: project only this workspace's members into a clean symlink directory when using a Workspace or added projects; always: always isolate; off: open the physical parent folder directly.",
+      "enum": ["auto", "always", "off"],
+      "default": "auto"
+    },
+    "isolatedWorkspaceDir": {
+      "type": "string",
+      "title": "Isolated workspaces base directory",
+      "description": "Base directory where isolated symlink workspaces (and New Isolated Workspace folders) are created. Default: ~/.openidea/workspaces.",
+      "default": "~/.openidea/workspaces"
+    },
+    "autoSwitchNamedWorkspace": {
+      "type": "boolean",
+      "title": "Auto-switch generic workspace folders to named workspace directory",
+      "description": "When an OpenIDEA Container Workspace lives in a generic folder whose name differs from the workspace name (e.g. D:\\workspace named 'my-ws'), automatically switch the window to the materialized ~/.openidea/workspaces/<name> directory so built-in terminals start with pwd = <name> and ls shows all configured projects.",
+      "default": true
+    },
+    "openInNewWindow": {
+      "type": "boolean",
+      "title": "Open switched project in new window",
+      "description": "When enabled, opening a project uses a new window instead of replacing the current one.",
+      "default": false
+    }
+  }
+}

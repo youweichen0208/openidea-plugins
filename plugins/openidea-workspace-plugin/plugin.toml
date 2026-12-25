@@ -1,0 +1,131 @@
+id = "youweichen.workspace"
+name = "Workspace"
+version = "0.4.3"
+description = "Manage isolated multi-project workspaces, refresh Git status, and pull the latest changes across their projects."
+authors = ["Youwei Chen"]
+homepage = "https://github.com/youweichen0208/openidea-workspace-plugin"
+license = "MIT"
+description-file = "README.md"
+change-notes = "0.4.3 — Keep Project and Workspace panels synchronized, make Git actions target the selected workspace, prevent unrelated workspaces from being marked Current, and handle tilde/absolute paths without duplicates across macOS, Linux, and Windows."
+categories = ["tools"]
+icon = "icon.svg"
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-startup-finished",
+  "on-event:files-changed",
+  "on-event:settings-changed",
+  "on-event:project-closed",
+  "on-event:file-opened",
+  "on-event:project-tree-expanded",
+  "on-event:editor-focused",
+  "on-event:vcs-changed",
+]
+
+[capabilities]
+required = ["project.read", "project.write", "ide.commands", "storage", "events", "process:sh", "process:powershell"]
+optional = ["fs.read:~/", "process:git"]
+
+[capabilities.reasons]
+"project.read" = "Read workspace roots, project paths, and .openidea/workspace.json manifests."
+"project.write" = "Keep the active workspace manifest and terminal start directory synchronized."
+"ide.commands" = "Open and reveal workspace and project panels."
+"storage" = "Save workspace customizations."
+"events" = "Refresh workspace state when projects or workspace manifests change."
+"fs.read:~/" = "Discover projects and list managed workspaces under the home directory."
+"process:git" = "Refresh Git status and pull fast-forward changes across workspace projects."
+"process:sh" = "Create, update, and safely delete isolated workspaces on macOS/Linux."
+"process:powershell" = "Create, update, and safely delete isolated workspaces on Windows."
+
+[[contributes.views]]
+id = "workspace"
+title = "Workspace"
+icon = "icons/workspace.svg"
+location = "left"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "open-workspace"
+title = "Workspace: Open Workspace Panel"
+icon = "icons/workspace.svg"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "add-managed-project"
+title = "Workspace: Add Project to Workspace…"
+icon = "plus"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "remove-managed-project"
+title = "Workspace: Remove Project from Workspace…"
+icon = "remove"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "create-workspace"
+title = "Workspace: New Workspace…"
+icon = "icons/workspace.svg"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "delete-workspace"
+title = "Workspace: Delete Workspace…"
+icon = "trash"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "git-status"
+title = "Workspace: Refresh Status (All Projects)"
+icon = "refresh"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "git-pull"
+title = "Workspace: Pull Latest Changes (All Projects)"
+icon = "git-pull"
+category = "Workspace"
+when = "projectOpen"
+
+[[contributes.commands]]
+id = "view-remove-managed-project"
+title = "Remove Project from Workspace"
+icon = "trash"
+category = "Workspace"
+when = "projectOpen"
+hidden = true
+
+[[contributes.commands]]
+id = "open-permissions"
+title = "Open Workspace Permissions"
+category = "Workspace"
+hidden = true
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-workspace"
+
+[[contributes.menus]]
+menu = "tools"
+command = "git-status"
+
+[[contributes.menus]]
+menu = "tools"
+command = "git-pull"
+
+[[contributes.statusBar]]
+id = "workspace-root"
+text = "Workspace"
+icon = "icons/workspace.svg"
+tooltip = "Open Workspace panel"
+command = "open-workspace"
+
+[contributes.settings]
+title = "Workspace"
+schema = "settings.schema.json"

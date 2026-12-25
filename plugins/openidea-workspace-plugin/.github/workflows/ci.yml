@@ -1,0 +1,219 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Run unit and MockHost integration tests
+        run: cargo test
+
+      - name: Build wasm32-wasip2 component
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo build --release --target wasm32-wasip2
+
+      - name: Smoke-test POSIX sh projection scripts
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, tempfile
+
+          src = pathlib.Path("src/projection.rs").read_text(encoding="utf-8")
+          def extract(name):
+              m = re.search(rf'pub const {name}: &str = r#"(.*?)"#;', src, re.S)
+              assert m, f"missing {name}"
+              return m.group(1)
+
+          sync_sh = extract("SYNC_SCRIPT")
+          create_sh = extract("CREATE_WORKSPACE_SCRIPT")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              home = os.path.join(tmp, "home")
+              ws_generic = os.path.join(home, "workspace")
+              ws_shared = os.path.join(home, "projects")
+              proj_a = os.path.join(ws_shared, "app-a")
+              proj_b = os.path.join(ws_shared, "app-b")
+              proj_c = os.path.join(ws_shared, "unrelated")
+              for d in [os.path.join(ws_generic, ".openidea"), proj_a, proj_b, proj_c]:
+                  os.makedirs(d, exist_ok=True)
+              pathlib.Path(proj_a, "hello.txt").write_text("ok", encoding="utf-8")
+
+              env = dict(os.environ, HOME=home)
+              mat_ws_json = '{"version":1,"name":"测试工作区","projects":["' + proj_a + '","' + proj_b + '"]}'
+              r = subprocess.run(
+                  ["/bin/sh", "-c", sync_sh, "_", ws_generic, "~/.openidea/workspaces/测试工作区", "app-a", proj_a, "app-b", proj_b],
+                  input=mat_ws_json, env=env, capture_output=True, text=True, check=True,
+              )
+              out_dir = r.stdout.strip()
+              assert out_dir == os.path.join(home, ".openidea/workspaces/测试工作区"), out_dir
+              assert sorted(e for e in os.listdir(out_dir) if not e.startswith(".")) == ["app-a", "app-b"]
+              assert pathlib.Path(out_dir, ".openidea/workspace.json").read_text(encoding="utf-8").strip() == mat_ws_json
+              assert pathlib.Path(out_dir, "app-a", "hello.txt").read_text(encoding="utf-8") == "ok"
+
+              subprocess.run(
+                  ["/bin/sh", "-c", sync_sh, "_", ws_generic, "~/.openidea/workspaces/测试工作区", "app-a", proj_a],
+                  env=env, capture_output=True, text=True, check=True,
+              )
+              assert sorted(e for e in os.listdir(out_dir) if not e.startswith(".")) == ["app-a"]
+              assert os.path.isdir(proj_b)
+
+              ws_json = '{"version":1,"name":"金牛座","projects":["' + proj_a + '"]}\n'
+              r2 = subprocess.run(
+                  ["/bin/sh", "-c", create_sh, "_", "~/.openidea/workspaces/金牛座", "app-a", proj_a],
+                  input=ws_json, env=env, capture_output=True, text=True, check=True,
+              )
+              out2 = r2.stdout.strip()
+              assert out2 == os.path.join(home, ".openidea/workspaces/金牛座"), out2
+              assert pathlib.Path(out2, ".openidea/workspace.json").read_text(encoding="utf-8") == ws_json
+              assert os.path.islink(os.path.join(out2, "app-a"))
+          print("POSIX sh projection smoke tests passed.")
+          PY
+
+      - name: Smoke-test Windows PowerShell 5.1 junction scripts
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Get-Content -LiteralPath "src/projection.rs" -Raw -Encoding UTF8
+          function Extract-Const([string]$name) {
+            $pattern = '(?s)pub const ' + [regex]::Escape($name) + ': &str = r#"(.*?)"#;'
+            $m = [regex]::Match($src, $pattern)
+            if (-not $m.Success) { throw "Missing $name" }
+            return $m.Groups[1].Value
+          }
+          $syncPs = Extract-Const 'SYNC_PS_SCRIPT'
+          $createPs = Extract-Const 'CREATE_WORKSPACE_PS_SCRIPT'
+
+          $tmp = Join-Path $env:RUNNER_TEMP ("ws-smoke-" + [guid]::NewGuid().ToString('N'))
+          $fakeHome = Join-Path $tmp 'home'
+          $wsGeneric = Join-Path $fakeHome 'workspace'
+          $wsShared = Join-Path $fakeHome 'projects'
+          $projA = Join-Path $wsShared 'app-a'
+          $projB = Join-Path $wsShared 'app-b'
+          $unrelated = Join-Path $wsShared 'unrelated'
+          @((Join-Path $wsGeneric '.openidea'), $projA, $projB, $unrelated) | ForEach-Object {
+            [void][System.IO.Directory]::CreateDirectory($_)
+          }
+          [System.IO.File]::WriteAllText((Join-Path $projA 'hello.txt'), 'ok', (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllText((Join-Path $projB 'keep.txt'), 'safe', (New-Object System.Text.UTF8Encoding($false)))
+
+          function Invoke-WinPs([string]$script, [string]$jsonInput, [string]$homeOverride) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+            $psi.Environment['USERPROFILE'] = $homeOverride
+            foreach ($a in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $script)) {
+              $psi.ArgumentList.Add($a)
+            }
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            $sw = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, $utf8)
+            $sw.Write($jsonInput)
+            $sw.Flush()
+            $sw.Close()
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $stderr = $proc.StandardError.ReadToEnd()
+            $proc.WaitForExit()
+            if ($proc.ExitCode -ne 0) {
+              throw "powershell.exe failed ($($proc.ExitCode)): $stderr"
+            }
+            return $stdout.Trim()
+          }
+
+          # 1) Generic standalone workspace + Chinese name + forward-slash targets -> junctions in BOTH wsGeneric and ~/.openidea/workspaces/测试工作区 + materialized workspace.json
+          $matWsJson = '{"version":1,"name":"测试工作区","projects":["' + ($projA -replace '\\', '/') + '","' + ($projB -replace '\\', '/') + '"]}'
+          $payload1 = @{
+            ws_root = ($wsGeneric -replace '\\', '/')
+            iso_dir = '~/.openidea/workspaces/测试工作区'
+            workspace_json = $matWsJson
+            links = @(
+              @{ name = 'app-a'; target = ($projA -replace '\\', '/') },
+              @{ name = 'app-b'; target = ($projB -replace '\\', '/') }
+            )
+          } | ConvertTo-Json -Depth 4
+          $out1 = Invoke-WinPs $syncPs $payload1 $fakeHome
+          $expected1 = Join-Path $fakeHome '.openidea\workspaces\测试工作区'
+          if ($out1 -ne $expected1) { throw "Expected '$expected1', got '$out1'" }
+          $names1 = @(Get-ChildItem -LiteralPath $out1 | Sort-Object Name | ForEach-Object Name)
+          if (($names1 -join ',') -ne '.openidea,app-a,app-b') { throw "Unexpected ls in isolated dir: $($names1 -join ',')" }
+          $matBytes = [System.IO.File]::ReadAllBytes((Join-Path $out1 '.openidea\workspace.json'))
+          if ($matBytes.Length -ge 3 -and $matBytes[0] -eq 0xEF -and $matBytes[1] -eq 0xBB -and $matBytes[2] -eq 0xBF) {
+            throw 'materialized workspace.json unexpectedly contains UTF-8 BOM'
+          }
+          if ([System.Text.Encoding]::UTF8.GetString($matBytes) -ne $matWsJson) { throw 'materialized workspace.json mismatch' }
+          $inPlaceNames1 = @(Get-ChildItem -LiteralPath $wsGeneric | Sort-Object Name | ForEach-Object Name)
+          if (($inPlaceNames1 -join ',') -ne '.openidea,app-a,app-b') { throw "Unexpected ls in standalone wsGeneric: $($inPlaceNames1 -join ',')" }
+          if ((Get-Content -LiteralPath (Join-Path $out1 'app-a\hello.txt') -Raw) -ne 'ok') { throw 'Junction read failed' }
+          if ((Get-Content -LiteralPath (Join-Path $wsGeneric 'app-a\hello.txt') -Raw) -ne 'ok') { throw 'In-place junction read failed' }
+
+          # 2) Remove app-b from workspace -> junction removed without deleting real target files
+          $payload2 = @{
+            ws_root = $wsGeneric
+            iso_dir = '~/.openidea/workspaces/测试工作区'
+            links = @(
+              @{ name = 'app-a'; target = $projA }
+            )
+          } | ConvertTo-Json -Depth 4
+          [void](Invoke-WinPs $syncPs $payload2 $fakeHome)
+          $names2 = @(Get-ChildItem -LiteralPath $out1 | Sort-Object Name | ForEach-Object Name)
+          if (($names2 -join ',') -ne '.openidea,app-a') { throw "Stale junction not removed: $($names2 -join ',')" }
+          if ((Get-Content -LiteralPath (Join-Path $projB 'keep.txt') -Raw) -ne 'safe') { throw 'Target directory was damaged!' }
+
+          # 3) Shared folder is never modified
+          $payload3 = @{
+            ws_root = $wsShared
+            iso_dir = '~/.openidea/workspaces/taurus'
+            links = @(
+              @{ name = 'app-a'; target = $projA }
+            )
+          } | ConvertTo-Json -Depth 4
+          $out3 = Invoke-WinPs $syncPs $payload3 $fakeHome
+          if ($out3 -ne (Join-Path $fakeHome '.openidea\workspaces\taurus')) { throw "Unexpected shared out: $out3" }
+          if (-not (Test-Path -LiteralPath $unrelated)) { throw 'Shared folder was modified!' }
+
+          # 4) Create workspace script writes UTF-8 (no BOM) workspace.json + junctions
+          $wsJson = '{"version":1,"name":"金牛座","projects":["' + ($projA -replace '\\', '\\\\') + '"]}'
+          $payload4 = @{
+            dir = '~/.openidea/workspaces/金牛座'
+            workspace_json = $wsJson
+            links = @(
+              @{ name = 'app-a'; target = $projA }
+            )
+          } | ConvertTo-Json -Depth 4
+          $out4 = Invoke-WinPs $createPs $payload4 $fakeHome
+          $expected4 = Join-Path $fakeHome '.openidea\workspaces\金牛座'
+          if ($out4 -ne $expected4) { throw "Expected '$expected4', got '$out4'" }
+          $bytes = [System.IO.File]::ReadAllBytes((Join-Path $out4 '.openidea\workspace.json'))
+          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            throw 'workspace.json unexpectedly contains UTF-8 BOM'
+          }
+          if ((Get-Content -LiteralPath (Join-Path $out4 'app-a\hello.txt') -Raw) -ne 'ok') { throw 'Created workspace junction failed' }
+
+          Write-Host 'Windows PowerShell 5.1 junction smoke tests passed.'
