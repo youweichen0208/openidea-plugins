@@ -1,0 +1,6 @@
+[submodule "plugins/openidea-wiki"]
+	path = plugins/openidea-wiki
+	url = https://github.com/youweichen0208/openidea-wiki.git
+[submodule "plugins/openidea-workspace-plugin"]
+	path = plugins/openidea-workspace-plugin
+	url = https://github.com/youweichen0208/openidea-workspace-plugin.git
