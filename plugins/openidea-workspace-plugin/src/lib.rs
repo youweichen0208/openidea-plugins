@@ -3,6 +3,7 @@
 //! Manages isolated multi-project workspaces and their project links from a native **Workspace**
 //! sidebar, refreshes Git status across member projects, and pulls fast-forward changes.
 
+pub mod agents_scaffold;
 pub mod git;
 pub mod native_ws;
 pub mod projection;
@@ -12,6 +13,9 @@ pub mod settings_toml;
 pub mod state;
 mod workspace_html;
 
+use agents_scaffold::{
+    parse_scaffold_counts, scaffold_agents_command, scaffold_agents_powershell_command,
+};
 use git::{
     PullOutcome, format_pull_report, format_status_table, parse_status, pull_args, status_args,
 };
@@ -103,6 +107,7 @@ struct Settings {
     isolated_mode: IsolatedMode,
     isolated_dir: String,
     auto_switch_named_workspace: bool,
+    auto_scaffold_agents_md: bool,
     open_in_new_window: bool,
 }
 
@@ -130,6 +135,7 @@ impl Settings {
             .unwrap_or_else(|| DEFAULT_WORKSPACES_BASE.to_owned());
         let auto_switch_named_workspace =
             host::setting_bool("autoSwitchNamedWorkspace").unwrap_or(true);
+        let auto_scaffold_agents_md = host::setting_bool("autoScaffoldAgentsMd").unwrap_or(true);
         let open_in_new_window = host::setting_bool("openInNewWindow").unwrap_or(false);
 
         Self {
@@ -140,6 +146,7 @@ impl Settings {
             isolated_mode,
             isolated_dir,
             auto_switch_named_workspace,
+            auto_scaffold_agents_md,
             open_in_new_window,
         }
     }
@@ -491,6 +498,7 @@ impl Plugin for WorkspacePlugin {
             "open-terminal" => self.cmd_open_terminal(ctx, None),
             "attach-all" => self.cmd_attach_all(ctx),
             "create-workspace" => self.cmd_create_workspace(ctx),
+            "scaffold-agents" => self.cmd_scaffold_agents(ctx, arg),
             "open-native-workspace" => self.cmd_open_native_workspace(ctx),
             "add-project" => self.cmd_add_project(ctx),
             "set-workspace-root" => self.cmd_set_workspace_root(ctx),
@@ -739,6 +747,9 @@ impl WorkspacePlugin {
             }
             Some("add") if !key.is_empty() => {
                 self.cmd_add_managed_project(ctx, Some(key))?;
+            }
+            Some("scaffold") if !key.is_empty() => {
+                self.cmd_scaffold_agents(ctx, Some(key))?;
             }
             Some("delete") if !key.is_empty() => {
                 self.cmd_delete_workspace(ctx, Some(key))?;
@@ -2008,17 +2019,172 @@ impl WorkspacePlugin {
             Err(e) => return Err(e),
         };
 
+        let scaffold_note = if settings.auto_scaffold_agents_md {
+            match self.scaffold_agents_in_dir(&project, &project_root, &created_dir, &name) {
+                Ok((created, skipped)) if created > 0 && skipped == 0 => {
+                    " Initialized AGENTS.md scaffold."
+                }
+                Ok((created, skipped)) if created > 0 => {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Workspace",
+                        &format!(
+                            "AGENTS.md scaffold in `{name}`: {created} created, {skipped} existing preserved."
+                        ),
+                    );
+                    ""
+                }
+                Ok(_) => "",
+                Err(e) => {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Workspace",
+                        &format!("Workspace `{name}` was created, but AGENTS.md scaffold failed: {e}"),
+                    );
+                    ""
+                }
+            }
+        } else {
+            ""
+        };
+
         host::refresh_view(VIEW_ID);
         let _ = host::reveal_view(VIEW_ID);
         host::notify(
             NotificationLevel::Info,
             "Workspace",
             &format!(
-                "Created workspace `{name}` at `{created_dir}` with {} project(s).",
+                "Created workspace `{name}` at `{created_dir}` with {} project(s).{scaffold_note}",
                 links.len()
             ),
         );
         Ok(Some(created_dir))
+    }
+
+    fn scaffold_agents_in_dir(
+        &self,
+        project: &Project,
+        project_root: &str,
+        workspace_dir: &str,
+        workspace_name: &str,
+    ) -> Result<(usize, usize), Error> {
+        let is_win = is_windows_create(project_root, workspace_dir, &[]);
+        let run_result = if is_win {
+            let _task = host::begin_task("Workspace: Initializing AGENTS.md scaffold", false);
+            let (ps_args, ps_stdin) =
+                scaffold_agents_powershell_command(workspace_dir, workspace_name);
+            match project.run_process("powershell", &ps_args, Some(&ps_stdin)) {
+                Ok(out) => Ok(out),
+                Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => {
+                    Err(Error::Denied(msg))
+                }
+                Err(Error::Denied(cap)) => {
+                    let (sh_args, sh_stdin) =
+                        scaffold_agents_command(workspace_dir, workspace_name);
+                    match project.run_process("sh", &sh_args, Some(&sh_stdin)) {
+                        Ok(out) => Ok(out),
+                        Err(_) => Err(Error::Denied(cap)),
+                    }
+                }
+                Err(Error::NotFound(_)) => {
+                    let (sh_args, sh_stdin) =
+                        scaffold_agents_command(workspace_dir, workspace_name);
+                    project.run_process("sh", &sh_args, Some(&sh_stdin))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let (sh_args, sh_stdin) = scaffold_agents_command(workspace_dir, workspace_name);
+            project.run_process("sh", &sh_args, Some(&sh_stdin))
+        };
+
+        match run_result {
+            Ok(out) if out.status == Some(0) => {
+                Ok(parse_scaffold_counts(&out.stdout).unwrap_or((0, 0)))
+            }
+            Ok(out) => {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_owned()
+                } else {
+                    format!("process exited with {:?}", out.status)
+                };
+                Err(Error::Failed(msg))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn cmd_scaffold_agents(
+        &self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        let (project, project_root) = self.active_project(ctx)?;
+        let settings = Settings::load();
+        let native = read_native_mode(&project, &project_root);
+        let choices = self.workspace_choices(&project_root, &native, &settings)?;
+        let choice = match arg {
+            Some(key) => {
+                let root = key.strip_prefix("root:").unwrap_or(key);
+                choices
+                    .iter()
+                    .find(|choice| self.same_host_path(&choice.root, root))
+                    .cloned()
+            }
+            None => self.pick_workspace("Initialize AGENTS.md Scaffold", &choices)?,
+        };
+        let Some(choice) = choice else {
+            return Ok(None);
+        };
+
+        let is_win = is_windows_create(&project_root, &choice.root, &[]);
+        match self.scaffold_agents_in_dir(&project, &project_root, &choice.root, &choice.name) {
+            Ok((created, skipped)) => {
+                let msg = if created > 0 && skipped == 0 {
+                    format!(
+                        "Initialized AGENTS.md scaffold in `{}` ({created} files created).",
+                        choice.name
+                    )
+                } else if created > 0 {
+                    format!(
+                        "Updated AGENTS.md scaffold in `{}` ({created} created, {skipped} existing preserved).",
+                        choice.name
+                    )
+                } else {
+                    format!(
+                        "AGENTS.md scaffold is already present in `{}` ({skipped} existing files preserved).",
+                        choice.name
+                    )
+                };
+                host::notify(NotificationLevel::Info, "Workspace", &msg);
+                Ok(Some(choice.root))
+            }
+            Err(Error::Denied(msg)) if is_untrusted_project_error(&msg) => {
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Workspace: Project Trust Required",
+                    "Trust the current project in OpenIDEA before initializing the AGENTS.md scaffold.",
+                );
+                Ok(None)
+            }
+            Err(Error::Denied(_)) => {
+                let cap = if is_win {
+                    "process:powershell"
+                } else {
+                    "process:sh"
+                };
+                notify_permission_required(
+                    "Workspace: Permission Required",
+                    &format!(
+                        "Grant `{cap}` in Settings › Plugins › Workspace to initialize the AGENTS.md scaffold."
+                    ),
+                );
+                Ok(None)
+            }
+            Err(e) => Err(Error::Failed(format!(
+                "failed to initialize AGENTS.md scaffold: {e}"
+            ))),
+        }
     }
 
     fn cmd_sync_links(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
@@ -4523,15 +4689,32 @@ mod tests {
 
         let captured_stdin: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let stdin_ref = Rc::clone(&captured_stdin);
+        let call_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let count_ref = Rc::clone(&call_count);
         host.on_process("sh", move |args, stdin| {
-            assert_eq!(args[3], "~/.openidea/workspaces/taurus");
-            assert_eq!(args.len(), 4);
-            *stdin_ref.borrow_mut() = stdin.map(str::to_owned);
-            Ok(ProcessOutput {
-                status: Some(0),
-                stdout: "/Users/alice/.openidea/workspaces/taurus\n".into(),
-                stderr: String::new(),
-            })
+            let idx = {
+                let mut count = count_ref.borrow_mut();
+                let current = *count;
+                *count += 1;
+                current
+            };
+            if idx == 0 {
+                assert_eq!(args[3], "~/.openidea/workspaces/taurus");
+                assert_eq!(args.len(), 4);
+                *stdin_ref.borrow_mut() = stdin.map(str::to_owned);
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "/Users/alice/.openidea/workspaces/taurus\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                assert_eq!(args[3], "/Users/alice/.openidea/workspaces/taurus");
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "6 0\n".into(),
+                    stderr: String::new(),
+                })
+            }
         });
 
         let mut plugin = WorkspacePlugin::default();
@@ -5856,13 +6039,29 @@ mod tests {
 
         let captured: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let cap_ref = Rc::clone(&captured);
+        let call_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let count_ref = Rc::clone(&call_count);
         host.on_process("powershell", move |_args, stdin| {
-            *cap_ref.borrow_mut() = stdin.map(str::to_owned);
-            Ok(ProcessOutput {
-                status: Some(0),
-                stdout: "C:\\Users\\alice\\.openidea\\workspaces\\taurus\r\n".into(),
-                stderr: String::new(),
-            })
+            let idx = {
+                let mut count = count_ref.borrow_mut();
+                let current = *count;
+                *count += 1;
+                current
+            };
+            if idx == 0 {
+                *cap_ref.borrow_mut() = stdin.map(str::to_owned);
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "C:\\Users\\alice\\.openidea\\workspaces\\taurus\r\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "6 0\r\n".into(),
+                    stderr: String::new(),
+                })
+            }
         });
 
         let mut plugin = WorkspacePlugin::default();
@@ -6221,5 +6420,163 @@ mod tests {
             (r"D:\repos\app-b".to_owned(), NativeMode::Single),
         ];
         assert_eq!(top_level_workspace_indices(&attached), vec![0]);
+    }
+
+    #[test]
+    fn create_workspace_auto_scaffolds_agents_md_by_default_and_respects_setting_off() {
+        let host = setup_workspace_host().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:/Users/alice",
+            "process:sh",
+            "storage",
+        ]);
+        host.answer_next_prompt(Some(&["taurus"]));
+
+        let calls: Rc<RefCell<Vec<(Vec<String>, Option<String>)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let calls_ref = Rc::clone(&calls);
+        host.on_process("sh", move |args, stdin| {
+            let idx = calls_ref.borrow().len();
+            calls_ref
+                .borrow_mut()
+                .push((args.to_vec(), stdin.map(str::to_owned)));
+            let stdout = if idx == 0 {
+                "/Users/alice/.openidea/workspaces/taurus\n"
+            } else {
+                "6 0\n"
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .run_command("create-workspace", &host.invocation(), None)
+            .unwrap();
+        {
+            let recorded = calls.borrow();
+            assert_eq!(recorded.len(), 2, "expected create + agents scaffold calls");
+            assert_eq!(recorded[1].0[3], "/Users/alice/.openidea/workspaces/taurus");
+            assert!(
+                recorded[1]
+                    .1
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("# taurus — Workspace Agent Guide")
+            );
+        }
+
+        // Setting autoScaffoldAgentsMd = false disables auto-generation on create.
+        calls.borrow_mut().clear();
+        host.set_setting("autoScaffoldAgentsMd", "false");
+        host.answer_next_prompt(Some(&["plain"]));
+        plugin
+            .run_command("create-workspace", &host.invocation(), None)
+            .unwrap();
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn scaffold_agents_context_menu_and_command_initialize_existing_workspace() {
+        let host = setup_managed_workspace_host();
+        let captured: Rc<RefCell<Vec<(Vec<String>, Option<String>)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let cap_ref = Rc::clone(&captured);
+        host.on_process("sh", move |args, stdin| {
+            cap_ref
+                .borrow_mut()
+                .push((args.to_vec(), stdin.map(str::to_owned)));
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "1 5\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .handle(
+                VIEW_ID,
+                ViewEvent::Message(
+                    r#"{"action":"scaffold","key":"root:/Users/alice/workspaces/team"}"#.into(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+        {
+            let recorded = captured.borrow();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0[3], "/Users/alice/workspaces/team");
+            assert!(
+                recorded[0]
+                    .1
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("# team — Workspace Agent Guide")
+            );
+        }
+
+        // Also callable directly via command ID with an explicit target key.
+        let result = plugin
+            .run_command(
+                "scaffold-agents",
+                &host.invocation(),
+                Some("root:/Users/alice/workspaces/team"),
+            )
+            .unwrap();
+        assert_eq!(result.as_deref(), Some("/Users/alice/workspaces/team"));
+        assert_eq!(captured.borrow().len(), 2);
+    }
+
+    #[test]
+    fn windows_create_workspace_auto_scaffolds_via_powershell() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:C:\\Users\\alice",
+            "process:powershell",
+            "storage",
+        ]);
+        host.set_project_root(Some(r"C:\Users\alice\projects\app-a"));
+        host.add_external_file(r"C:\Users\alice\projects\.openidea-workspace", "");
+        host.answer_next_prompt(Some(&["taurus"]));
+
+        let calls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls_ref = Rc::clone(&calls);
+        host.on_process("powershell", move |_args, stdin| {
+            let idx = calls_ref.borrow().len();
+            calls_ref
+                .borrow_mut()
+                .push(stdin.unwrap_or_default().to_owned());
+            let stdout = if idx == 0 {
+                "C:\\Users\\alice\\.openidea\\workspaces\\taurus\r\n"
+            } else {
+                "6 0\r\n"
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .run_command("create-workspace", &host.invocation(), None)
+            .unwrap();
+        let recorded = calls.borrow();
+        assert_eq!(recorded.len(), 2);
+        let scaffold_payload: serde_json::Value = serde_json::from_str(&recorded[1]).unwrap();
+        assert_eq!(
+            scaffold_payload["dir"],
+            r"C:\Users\alice\.openidea\workspaces\taurus"
+        );
+        assert_eq!(scaffold_payload["files"].as_array().unwrap().len(), 6);
     }
 }

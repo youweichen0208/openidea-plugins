@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | `v1.0.0` | `1.0.0` | `1.0.0` |
 
-Release 同时提供 `local.openidea-wiki-1.0.0.oiplugin` 和 `youweichen.workspace-1.0.0.oiplugin` 两个安装包。需要手动安装时，下载两个文件，在 **Settings → Plugins → Install Plugin from Disk…** 中依次选择并核对权限。安装包和全局开发链接两种方式每次只使用一种。
+Release 同时提供 `local.openidea-wiki-1.0.0.oiplugin` 和 `youweichen.workspace-1.0.0.oiplugin` 两个安装包。其中 Workspace `1.0.0` 在新建工作区时会自动生成轻量级 `AGENTS.md` 与 `.agents/` 模板骨架（不侵入各代码仓 VCS，旧工作区也可通过右键菜单 **Initialize AGENTS.md Scaffold** 补齐，可在插件设置 `autoScaffoldAgentsMd` 中开关）。需要手动安装时，下载两个文件，在 **Settings → Plugins → Install Plugin from Disk…** 中依次选择并核对权限。安装包和全局开发链接两种方式每次只使用一种。
 
 ## 环境要求
 

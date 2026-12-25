@@ -43,6 +43,12 @@
       "description": "When an OpenIDEA Container Workspace lives in a generic folder whose name differs from the workspace name (e.g. D:\\workspace named 'my-ws'), automatically switch the window to the materialized ~/.openidea/workspaces/<name> directory so built-in terminals start with pwd = <name> and ls shows all configured projects.",
       "default": true
     },
+    "autoScaffoldAgentsMd": {
+      "type": "boolean",
+      "title": "Auto-generate AGENTS.md scaffold for new workspaces",
+      "description": "When creating a new workspace, automatically generate a lightweight AGENTS.md and .agents/ template scaffold in the workspace root (never overwrites existing files and never writes into member repositories' VCS).",
+      "default": true
+    },
     "openInNewWindow": {
       "type": "boolean",
       "title": "Open switched project in new window",

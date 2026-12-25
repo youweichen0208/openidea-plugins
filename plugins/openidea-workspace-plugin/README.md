@@ -5,7 +5,8 @@ Manage all isolated multi-project workspaces and their projects from OpenIDEA's 
 ## Features
 
 - **Select / Switch Workspace**: click a workspace only to expand or collapse its projects. To make a workspace current, synchronize its terminal directory, and open it in the current window's Project panel, right-click it and confirm **Switch Workspace…**. Only the workspace actually open in the current window is marked **Current**.
-- **New / Delete Workspace**: right-click the sidebar's empty area to create a workspace, or right-click a workspace to delete it. Creation starts with an empty project list and does not switch the current project window; add projects afterwards through the workspace's right-click menu. Deletion requires confirmation.
+- **New / Delete Workspace**: right-click the sidebar's empty area to create a workspace, or right-click a workspace to delete it. Creation starts with an empty project list, automatically generates a lightweight `AGENTS.md` and `.agents/` scaffold (configurable via `autoScaffoldAgentsMd`, enabled by default), and does not switch the current project window; add projects afterwards through the workspace's right-click menu. Deletion requires confirmation.
+- **Initialize `AGENTS.md` Scaffold**: right-click any existing workspace and choose **Initialize AGENTS.md Scaffold** (or run **Workspace: Initialize AGENTS.md Scaffold…**) to add any missing `AGENTS.md` or `.agents/` template files without overwriting customized files.
 - **Add / Remove Project**: right-click a workspace to add a project folder directly, or right-click a project to remove it from its owning workspace. The workspace manifest and project links are updated together. For the active workspace, OpenIDEA's native Project panel is updated through native workspace actions as well.
 - **Refresh Status**: run Git status across the selected workspace's repositories and show each repository's branch and working-tree summary inline. Start, progress, success, and failure notifications keep the current operation clear; the full report is available in **Output › Workspace**.
 - **Pull Latest Changes**: run `git pull --ff-only` across the selected workspace's repositories after confirmation. Progress and result notifications distinguish updated, already up-to-date, and failed repositories, including an explicit message when every repository is up to date; the full summary is available in **Output › Workspace**.
@@ -16,15 +17,16 @@ Managed workspaces are stored under `~/.openidea/workspaces/<name>` by default. 
 
 ## Using `AGENTS.md` with Managed Workspaces
 
-Because a managed workspace preserves real files alongside project links, you can keep lightweight, workspace-scoped `AGENTS.md` guidance directly in `~/.openidea/workspaces/<name>` without polluting any member repository's version control.
+Because a managed workspace preserves real files alongside project links, the plugin automatically scaffolds a lightweight, workspace-scoped `AGENTS.md` and `.agents/` structure directly inside `~/.openidea/workspaces/<name>` whenever you create a workspace (toggleable via **Settings › Workspace › Auto-generate AGENTS.md scaffold for new workspaces**, enabled by default), without touching any member repository's version control.
 
-### Recommended Layout
+### Generated Layout
 
 ```text
 ~/.openidea/workspaces/<name>/
 ├── AGENTS.md                         # Lightweight workspace router (~40–80 lines)
 ├── .agents/
-│   ├── repos/<repo>.md               # Per-repo high-level guides (outside repo VCS)
+│   ├── repos/                        # Per-repo high-level guides (<repo>.md, outside repo VCS)
+│   ├── cross-repo/                   # Optional complex cross-repo flow notes
 │   ├── templates/                    # Reusable scaffolds for code repos and notes
 │   └── workflows/bootstrap-agents.md # On-demand initialization & refresh instructions
 ├── <repo-a>/                         # Project link (unmodified Git working tree)
@@ -33,8 +35,8 @@ Because a managed workspace preserves real files alongside project links, you ca
 
 ### Workflow
 
-1. **Create a workspace and add projects** — group the repositories (and optional knowledge base) you want to work across.
-2. **Place a lightweight `AGENTS.md` scaffold in the workspace root** — copy your root `AGENTS.md` and `.agents/` templates into the workspace directory (for example, from a reusable local folder such as `~/.openidea/templates/workspace-agents/`).
+1. **Create a workspace and add projects** — creating a workspace automatically generates `AGENTS.md` and `.agents/` with the workspace name pre-filled. For existing workspaces, right-click the workspace and click **Initialize AGENTS.md Scaffold** (existing files are always preserved).
+2. **Add your repositories (and optional knowledge base)** — link member folders into the workspace through the sidebar.
 3. **Bootstrap with your coding agent** — ask the agent to read the workspace `AGENTS.md`, inventory the workspace members, draft concise per-project guides under `.agents/repos/<repo>.md`, and summarize routing and macro cross-repo relationships back into the root `AGENTS.md`.
 
 ### Guidelines
