@@ -14,9 +14,38 @@ The sidebar lists only managed workspaces, with their projects nested beneath th
 
 Managed workspaces are stored under `~/.openidea/workspaces/<name>` by default. Deleting a workspace removes only its managed project links, manifest, and empty directories. Original projects and additional metadata are never deleted; preserved content may leave the workspace directory in place.
 
+## Using `AGENTS.md` with Managed Workspaces
+
+Because a managed workspace preserves real files alongside project links, you can keep lightweight, workspace-scoped `AGENTS.md` guidance directly in `~/.openidea/workspaces/<name>` without polluting any member repository's version control.
+
+### Recommended Layout
+
+```text
+~/.openidea/workspaces/<name>/
+├── AGENTS.md                         # Lightweight workspace router (~40–80 lines)
+├── .agents/
+│   ├── repos/<repo>.md               # Per-repo high-level guides (outside repo VCS)
+│   ├── templates/                    # Reusable scaffolds for code repos and notes
+│   └── workflows/bootstrap-agents.md # On-demand initialization & refresh instructions
+├── <repo-a>/                         # Project link (unmodified Git working tree)
+└── <notes>/                          # Optional knowledge base (read-only + scratch dir)
+```
+
+### Workflow
+
+1. **Create a workspace and add projects** — group the repositories (and optional knowledge base) you want to work across.
+2. **Place a lightweight `AGENTS.md` scaffold in the workspace root** — copy your root `AGENTS.md` and `.agents/` templates into the workspace directory (for example, from a reusable local folder such as `~/.openidea/templates/workspace-agents/`).
+3. **Bootstrap with your coding agent** — ask the agent to read the workspace `AGENTS.md`, inventory the workspace members, draft concise per-project guides under `.agents/repos/<repo>.md`, and summarize routing and macro cross-repo relationships back into the root `AGENTS.md`.
+
+### Guidelines
+
+- **Keep member VCS clean**: Store per-repo guides under `.agents/repos/<repo>.md` by default so member repositories remain untouched. If you place an `AGENTS.md` inside a repository root for standalone use, exclude it locally via `.git/info/exclude` instead of modifying shared `.gitignore` files.
+- **Document direction, not fast-changing details**: Capture stable orientation — repository boundaries, architectural layers, how to navigate the codebase, primary verification entry points, and macro upstream/downstream relationships. Let the agent read current source files for implementation details.
+- **Use progressive disclosure**: Keep the root `AGENTS.md` compact as a routing table; load per-repo guides, knowledge-base rules (read-only by default with an explicit buffer folder such as `agent-notes/` for agent drafts), and bootstrap workflows only when relevant.
+
 ## Installation
 
-1. Download the latest `youweichen.workspace-<version>.oiplugin` from [Releases](https://github.com/youweichen0208/openidea-workspace-plugin/releases).
+1. Download `youweichen.workspace-1.0.0.oiplugin` from [Releases](https://github.com/youweichen0208/openidea-plugins/releases).
 2. In OpenIDEA, open **Settings › Plugins › Install Plugin from Disk…** and select the package.
 3. Review the requested capabilities and reload the plugin when prompted.
 

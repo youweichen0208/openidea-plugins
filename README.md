@@ -7,17 +7,17 @@
 | OpenIDEA Wiki | `plugins/openidea-wiki` | `local.openidea-wiki` |
 | Workspace | `plugins/openidea-workspace-plugin` | `youweichen.workspace` |
 
-两个插件的全部源码和提交历史都由当前仓库管理。每个插件保留独立版本号，根仓提交固定一套完整、可复现的插件源码。
+两个插件的全部源码和提交历史都由当前仓库管理。两个插件不再保留各自独立版本号，统一使用当前仓库的发行版本号；根仓提交固定一套完整、可复现的插件源码。
 
 ## 发行版本
 
-当前整体发行版本为 [**v1.0.0**](https://github.com/youweichen0208/openidea-plugins/releases/tag/v1.0.0)，包含：
+当前统一发行版本为 [**v1.0.0**](https://github.com/youweichen0208/openidea-plugins/releases/tag/v1.0.0)，包含：
 
-| 整体版本 | OpenIDEA Wiki | Workspace |
+| 统一版本 | OpenIDEA Wiki | Workspace |
 | --- | --- | --- |
-| `v1.0.0` | `0.1.0` | `0.4.3` |
+| `v1.0.0` | `1.0.0` | `1.0.0` |
 
-Release 同时提供 `local.openidea-wiki-0.1.0.oiplugin` 和 `youweichen.workspace-0.4.3.oiplugin` 两个安装包。需要手动安装时，下载两个文件，在 **Settings → Plugins → Install Plugin from Disk…** 中依次选择并核对权限。安装包和全局开发链接两种方式每次只使用一种。
+Release 同时提供 `local.openidea-wiki-1.0.0.oiplugin` 和 `youweichen.workspace-1.0.0.oiplugin` 两个安装包。需要手动安装时，下载两个文件，在 **Settings → Plugins → Install Plugin from Disk…** 中依次选择并核对权限。安装包和全局开发链接两种方式每次只使用一种。
 
 ## 环境要求
 
