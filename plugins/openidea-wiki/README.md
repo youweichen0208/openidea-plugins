@@ -12,7 +12,7 @@
 | --- | --- |
 | 直接体验 | 在浏览器打开 `dist/preview.html`。左下角依次是新建、打开、下载和切换主题。预览里按 ⌘S 或 Ctrl+S 下载副本。 |
 | 在 macOS 上开发 | 运行 `npm run link:global` 构建并为当前用户的所有项目链接 Wiki。运行 `npm run dev` 还会创建练习项目 `.scratch/notes`，并请求 OpenIDEA 打开 `python.md`。 |
-| 安装打包版 | 打开 OpenIDEA 的 **Settings → Plugins → 齿轮 → Install Plugin from Package File…**，选择 `dist/local.openidea-wiki-1.0.1.oiplugin`，核对 ID 后确认。 |
+| 安装打包版 | 打开 OpenIDEA 的 **Settings → Plugins → 齿轮 → Install Plugin from Package File…**，选择 `dist/local.openidea-wiki-1.0.2.oiplugin`，核对 ID 后确认。 |
 
 练习项目用的是 [Python 笔记](examples/python.md) 和 [配套源码](examples/module.py) 的副本。再次启动保留你的修改。首次链接后，打开 **Settings → Plugins → Installed → Linked for development → OpenIDEA Wiki**，确认 Scope 为 Global。若显示 Needs permission，请检查插件来源，并在信任本地构建的情况下点 **Review Permissions… → Allow**。
 

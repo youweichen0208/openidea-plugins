@@ -1,12 +1,12 @@
 id = "youweichen.workspace"
 name = "Workspace"
-version = "1.0.1"
+version = "1.0.2"
 description = "Manage isolated multi-project workspaces, refresh Git status, and pull the latest changes across their projects."
 authors = ["Youwei Chen"]
 homepage = "https://github.com/youweichen0208/openidea-plugins"
 license = "MIT"
 description-file = "README.md"
-change-notes = "1.0.1 — Fix duplicate Workspace entries on Windows after workspace creation by resolving and caching the host home directory before the sidebar refreshes."
+change-notes = "1.0.2 — Fix Git status and pull for container workspace members outside fs.read grants by probing open projects through project.read before falling back to fs.stat."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.22"

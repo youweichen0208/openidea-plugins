@@ -47,7 +47,7 @@ Because a managed workspace preserves real files alongside project links, the pl
 
 ## Installation
 
-1. Download `youweichen.workspace-1.0.1.oiplugin` from [Releases](https://github.com/youweichen0208/openidea-plugins/releases).
+1. Download `youweichen.workspace-1.0.2.oiplugin` from [Releases](https://github.com/youweichen0208/openidea-plugins/releases).
 2. In OpenIDEA, open **Settings › Plugins › Install Plugin from Disk…** and select the package.
 3. Review the requested capabilities and reload the plugin when prompted.
 
