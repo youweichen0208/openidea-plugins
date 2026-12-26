@@ -181,6 +181,13 @@ impl DirReader for HostFs {
     }
 
     fn exists(&self, path: &str) -> bool {
+        // Native workspace members may sit outside every `fs.read` grant. Their owning
+        // open project can still resolve them through the granted `project.read` capability.
+        if let Some(project) = host::project_of(path)
+            && let Ok(true) = project.exists(path)
+        {
+            return true;
+        }
         host::fs::stat(path).is_ok()
     }
 }
@@ -4423,6 +4430,66 @@ mod tests {
 
         let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
         assert_eq!(view_html(&view).matches("main · clean").count(), 1);
+    }
+
+    #[test]
+    fn git_commands_detect_container_members_outside_fs_grant() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "ide.commands",
+            "fs.read:C:/Users/alice",
+            "process:git",
+            "storage",
+        ]);
+        let workspace_root = "C:/Users/alice/.openidea/workspaces/taurusdb专家系统";
+        let orchestrator = "D:/projects/taurus-ops-orchestrator";
+        let knowledge_base = "D:/projects/taurus-ops-knowledge-base";
+        let manifest = format!(
+            r#"{{"version":1,"name":"taurusdb专家系统","projects":["{orchestrator}","{knowledge_base}"]}}"#
+        );
+        host.set_project_root(Some(workspace_root));
+        host.set_setting(
+            "isolatedWorkspaceDir",
+            r#""C:/Users/alice/.openidea/workspaces""#,
+        );
+        host.add_file(WORKSPACE_FILE, &manifest);
+        host.add_external_file(
+            "C:/Users/alice/.openidea/workspaces/taurusdb专家系统/.openidea/workspace.json",
+            &manifest,
+        );
+        for repo in [orchestrator, knowledge_base] {
+            host.add_project(repo);
+            host.add_dir(&format!("{repo}/.git"));
+        }
+        host.on_process("git", |args, _| {
+            let stdout = if args.iter().any(|arg| arg == "pull") {
+                "Already up to date.\n"
+            } else {
+                "## main...origin/main\n"
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        let status = plugin
+            .run_command("git-status", &host.invocation(), None)
+            .unwrap()
+            .expect("member repositories should be detected for git status");
+        assert!(status.contains("taurus-ops-orchestrator"));
+        assert!(status.contains("taurus-ops-knowledge-base"));
+
+        host.answer_next_prompt(Some(&["ok"]));
+        let pull = plugin
+            .run_command("git-pull", &host.invocation(), None)
+            .unwrap()
+            .expect("member repositories should be detected for git pull");
+        assert!(pull.contains("0 updated, 2 up to date, 0 failed"));
+        assert_eq!(host.process_runs().len(), 4);
+        assert_eq!(host.tasks().len(), 2);
     }
 
     #[test]
