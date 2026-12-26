@@ -1,12 +1,12 @@
 id = "youweichen.workspace"
 name = "Workspace"
-version = "1.0.0"
+version = "1.0.1"
 description = "Manage isolated multi-project workspaces, refresh Git status, and pull the latest changes across their projects."
 authors = ["Youwei Chen"]
 homepage = "https://github.com/youweichen0208/openidea-plugins"
 license = "MIT"
 description-file = "README.md"
-change-notes = "1.0.0 — Unified version under openidea-plugins v1.0.0; auto-generate lightweight AGENTS.md and .agents/ scaffolds when creating workspaces (with right-click initialization for existing workspaces and zero member-repo VCS intrusion), keep Project and Workspace panels synchronized, make Git actions target the selected workspace, prevent unrelated workspaces from being marked Current, and handle tilde/absolute paths without duplicates across macOS, Linux, and Windows."
+change-notes = "1.0.1 — Fix duplicate Workspace entries on Windows after workspace creation by resolving and caching the host home directory before the sidebar refreshes."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.22"

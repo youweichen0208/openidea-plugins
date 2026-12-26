@@ -1,6 +1,6 @@
 id = "local.openidea-wiki"
 name = "OpenIDEA Wiki"
-version = "1.0.0"
+version = "1.0.1"
 description = "Edit Markdown as a local document with an outline, code blocks and slash commands."
 engines.openidea = "^1.5"
 wasm = "plugin.wasm"
