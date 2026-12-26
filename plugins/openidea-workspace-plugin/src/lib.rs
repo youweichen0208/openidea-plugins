@@ -1918,7 +1918,7 @@ impl WorkspacePlugin {
         Ok(Some(target_dir))
     }
 
-    fn cmd_create_workspace(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
+    fn cmd_create_workspace(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let (project, project_root) = self.active_project(ctx)?;
         let settings = Settings::load();
 
@@ -2018,6 +2018,8 @@ impl WorkspacePlugin {
             }
             Err(e) => return Err(e),
         };
+
+        self.cache_host_home_from_resolved_dir(&target_dir, &created_dir);
 
         let scaffold_note = if settings.auto_scaffold_agents_md {
             match self.scaffold_agents_in_dir(&project, &project_root, &created_dir, &name) {
@@ -2323,9 +2325,7 @@ impl WorkspacePlugin {
         )
     }
 
-    /// Runs the platform projection script (PowerShell junctions on Windows with Git Bash `sh`
-    /// fallback; POSIX `sh` symlinks on macOS/Linux).
-    fn cache_host_home_from_sync(&mut self, planned_dir: &str, resolved_dir: &str) {
+    fn cache_host_home_from_resolved_dir(&mut self, planned_dir: &str, resolved_dir: &str) {
         let planned = normalize_path(planned_dir);
         let Some(relative) = planned
             .strip_prefix("~/")
@@ -2350,6 +2350,8 @@ impl WorkspacePlugin {
         }
     }
 
+    /// Runs the platform projection script (PowerShell junctions on Windows with Git Bash `sh`
+    /// fallback; POSIX `sh` symlinks on macOS/Linux).
     fn sync_projection(
         &mut self,
         project: &Project,
@@ -2405,7 +2407,7 @@ impl WorkspacePlugin {
                 } else {
                     normalize_path(printed).to_owned()
                 };
-                self.cache_host_home_from_sync(&plan.dir, &resolved_dir);
+                self.cache_host_home_from_resolved_dir(&plan.dir, &resolved_dir);
                 SyncState::Synced(resolved_dir)
             }
             Ok(out) => {
@@ -3506,7 +3508,7 @@ mod tests {
             })
         });
         let mut plugin = WorkspacePlugin::default();
-        plugin.cache_host_home_from_sync(
+        plugin.cache_host_home_from_resolved_dir(
             "~/.openidea/workspaces/plugins",
             "/Users/alice/.openidea/workspaces/plugins",
         );
@@ -6088,6 +6090,62 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(payload["workspace_json"].as_str().unwrap()).unwrap();
         assert_eq!(manifest["projects"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn windows_create_refreshes_without_duplicate_workspace_rows() {
+        let env_home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap();
+        let env_read = format!("fs.read:{env_home}");
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "ide.commands",
+            "fs.read:C:\\Users\\alice",
+            "fs.read:C:/Users/alice",
+            &env_read,
+            "process:powershell",
+            "storage",
+        ]);
+        host.set_project_root(Some(r"C:\Users\alice\.openidea\workspaces\team"));
+        let team_manifest = r#"{"version":1,"name":"team","projects":[]}"#;
+        let taurus_manifest = r#"{"version":1,"name":"taurus","projects":[]}"#;
+        host.add_file(WORKSPACE_FILE, team_manifest);
+        for base in [
+            r"C:\Users\alice\.openidea\workspaces".to_owned(),
+            "C:/Users/alice/.openidea/workspaces".to_owned(),
+            format!("{env_home}/.openidea/workspaces"),
+        ] {
+            for (name, manifest) in [("team", team_manifest), ("taurus", taurus_manifest)] {
+                let root = join_path(&base, name);
+                host.add_external_file(&join_path(&root, WORKSPACE_FILE), manifest);
+            }
+        }
+        host.answer_next_prompt(Some(&["taurus"]));
+        host.on_process("powershell", |_args, stdin| {
+            let payload = serde_json::from_str::<serde_json::Value>(stdin.unwrap()).unwrap();
+            let stdout = if payload.get("workspace_json").is_some() {
+                "C:\\Users\\alice\\.openidea\\workspaces\\taurus\r\n"
+            } else {
+                "6 0\r\n"
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = WorkspacePlugin::default();
+        plugin
+            .run_command("create-workspace", &host.invocation(), None)
+            .unwrap();
+        let view = plugin.render(VIEW_ID, None, &host.invocation()).unwrap();
+        let html = view_html(&view);
+
+        assert_eq!(html.matches(">team</span>").count(), 1);
+        assert_eq!(html.matches(">taurus</span>").count(), 1);
     }
 
     #[test]
